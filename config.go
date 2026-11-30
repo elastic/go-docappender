@@ -326,13 +326,30 @@ type BulkIndexerConfig struct {
 
 	// PopulateFailedDocsInput controls whether each BulkIndexerResponseItem.Input
 	// in BulkIndexerResponseStat.FailedDocs is populated with the input of the item,
-	// which includes the action line and the document line.
+	// which includes the action line and the document line. Whole-bulk failures
+	// reported through PopulateFailedDocsOnRequestFailure leave Input empty.
 	//
 	// WARNING: this is provided for testing and debugging only.
 	// Use with caution as it may expose sensitive data; any clients
 	// of go-docappender enabling this should relay this warning to
 	// their users. Setting this will also add memory overhead.
 	PopulateFailedDocsInput bool
+
+	// PopulateFailedDocsOnRequestFailure makes Flush return every sent document
+	// in FailedDocs when Flush fails after handing the request to the client
+	// (transport errors, non-2xx responses, decode or validation errors, or
+	// failed-document extraction errors). Other stats (Indexed, IndexStats,
+	// RetriedDocs, and FailureStoreDocs) are left zero. Only Position, Tag, and
+	// Status are set on those entries: Status is the HTTP status on non-2xx
+	// responses and 0 on transport, decode, validation, or extraction errors.
+	// Transport, decode, validation, and extraction failures can report
+	// documents that Elasticsearch already indexed. Input stays empty even if
+	// PopulateFailedDocsInput is on. Failures before handing the request to the
+	// client retain the buffer and leave FailedDocs empty.
+	//
+	// Turning this on also requires one non-zero status per sent document in the
+	// response, even with a custom FilterPath. Disabled by default.
+	PopulateFailedDocsOnRequestFailure bool
 
 	// Dictionary of key-value pairs to pass with the bulk request
 	QueryParams map[string][]string
@@ -343,7 +360,9 @@ type BulkIndexerConfig struct {
 	//
 	// Note: If `items.*._index.items` is not in the FilterPath
 	// than the FailedDocs in the BulkIndexerResponseStat will not
-	// have the Index field set.
+	// have the Index field set. Setting BulkIndexerItem.Tag or
+	// PopulateFailedDocsOnRequestFailure requires `items.*.status` in the
+	// response so every sent document has a positional status.
 	//
 	// FilterPath is Unset by default
 	FilterPath string

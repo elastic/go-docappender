@@ -1478,3 +1478,488 @@ func TestBulkIndexerExtractsLargeFailedDocuments(t *testing.T) {
 		})
 	}
 }
+
+func addTaggedDoc(t *testing.T, bi *docappender.BulkIndexer, id string, tag int) {
+	t.Helper()
+	require.NoError(t, bi.Add(docappender.BulkIndexerItem{
+		Index: "idx",
+		Body:  strings.NewReader(fmt.Sprintf(`{"id":%q}`, id)),
+		Tag:   tag,
+	}))
+}
+
+func TestBulkIndexerTagsAcrossRetries(t *testing.T) {
+	const ok, bad, tooMany = http.StatusCreated, http.StatusBadRequest, http.StatusTooManyRequests
+
+	for _, compression := range []int{gzip.NoCompression, gzip.BestSpeed} {
+		t.Run(fmt.Sprintf("retries/compression=%d", compression), func(t *testing.T) {
+			cfg := bulkReplies(t,
+				documentStatuses(t, []string{"a", "buf", "b", "c", "d"}, ok, tooMany, bad, tooMany, tooMany),
+				documentStatuses(t, []string{"buf", "c", "d", "e"}, ok, tooMany, bad, tooMany),
+				documentStatuses(t, []string{"c", "e"}, tooMany, ok),
+			)
+			cfg.CompressionLevel = compression
+			cfg.MaxDocumentRetries = 2
+			cfg.PopulateFailedDocsInput = true
+
+			bi, err := docappender.NewBulkIndexer(cfg)
+			require.NoError(t, err)
+
+			// Start with tag 0 and AddBuffer so tags stays nil until tag 10 arrives.
+			addTaggedDoc(t, bi, "a", 0)
+			require.NoError(t, bi.AddBuffer(ndjsonBuffer{
+				Reader: strings.NewReader("{\"create\":{\"_index\":\"idx\"}}\n{\"id\":\"buf\"}\n"),
+				items:  1,
+			}))
+			addTaggedDoc(t, bi, "b", 10)
+			addTaggedDoc(t, bi, "c", 20)
+			addTaggedDoc(t, bi, "d", -5)
+			bi.Reset() // Clears byte counters only, not buffered items or tags.
+
+			stat := flushNoError(t, bi)
+			assert.EqualValues(t, 1, stat.Indexed)
+			assert.EqualValues(t, 3, stat.RetriedDocs)
+			require.Len(t, stat.FailedDocs, 1)
+			assert.Equal(t, 2, stat.FailedDocs[0].Position)
+			assert.Equal(t, 10, stat.FailedDocs[0].Tag)
+			assert.Contains(t, stat.FailedDocs[0].Input, `"id":"b"`)
+
+			// Retried items are now at positions 0 (buf, tag 0), 1 (c, tag 20), 2 (d, tag -5).
+			addTaggedDoc(t, bi, "e", 30)
+			stat = flushNoError(t, bi)
+			assert.EqualValues(t, 1, stat.Indexed)
+			assert.EqualValues(t, 2, stat.RetriedDocs)
+			require.Len(t, stat.FailedDocs, 1)
+			assert.Equal(t, 2, stat.FailedDocs[0].Position)
+			assert.Equal(t, -5, stat.FailedDocs[0].Tag)
+			assert.Contains(t, stat.FailedDocs[0].Input, `"id":"d"`)
+
+			// Retried items are now at positions 0 (c, tag 20, retry 2) and 1 (e, tag 30, retry 1).
+			stat = flushNoError(t, bi)
+			assert.EqualValues(t, 1, stat.Indexed)
+			assert.Zero(t, stat.RetriedDocs)
+			require.Len(t, stat.FailedDocs, 1)
+			assert.Equal(t, 0, stat.FailedDocs[0].Position)
+			assert.Equal(t, 20, stat.FailedDocs[0].Tag)
+			assert.Contains(t, stat.FailedDocs[0].Input, `"id":"c"`)
+		})
+	}
+
+	t.Run("zero-tag retry after tagged bulk", func(t *testing.T) {
+		cfg := bulkReplies(t,
+			documentStatuses(t, []string{"a", "b"}, ok, tooMany),
+			documentStatuses(t, []string{"b", "c"}, bad, bad),
+		)
+		cfg.MaxDocumentRetries = 1
+		bi, err := docappender.NewBulkIndexer(cfg)
+		require.NoError(t, err)
+
+		addTaggedDoc(t, bi, "a", 10)
+		addTaggedDoc(t, bi, "b", 0)
+		stat := flushNoError(t, bi)
+		assert.EqualValues(t, 1, stat.Indexed)
+		assert.EqualValues(t, 1, stat.RetriedDocs)
+
+		// b (tag 0) is now at position 0; adding c (tag 20) at position 1 must
+		// not resurrect a's old tag 10 from a reused backing array.
+		addTaggedDoc(t, bi, "c", 20)
+		stat = flushNoError(t, bi)
+		require.Len(t, stat.FailedDocs, 2)
+		assert.Equal(t, 0, stat.FailedDocs[0].Position)
+		assert.Equal(t, 0, stat.FailedDocs[0].Tag)
+		assert.Equal(t, 1, stat.FailedDocs[1].Position)
+		assert.Equal(t, 20, stat.FailedDocs[1].Tag)
+	})
+
+	t.Run("no retries configured", func(t *testing.T) {
+		cfg := bulkReplies(t, documentStatuses(t, []string{"a", "b", "c"}, ok, bad, tooMany))
+		bi, err := docappender.NewBulkIndexer(cfg)
+		require.NoError(t, err)
+
+		addTaggedDoc(t, bi, "a", 0)
+		addTaggedDoc(t, bi, "b", 7)
+		addTaggedDoc(t, bi, "c", -3)
+
+		stat := flushNoError(t, bi)
+		assert.EqualValues(t, 1, stat.Indexed)
+		require.Len(t, stat.FailedDocs, 2)
+		assert.Equal(t, 1, stat.FailedDocs[0].Position)
+		assert.Equal(t, 7, stat.FailedDocs[0].Tag)
+		assert.Equal(t, 2, stat.FailedDocs[1].Position)
+		assert.Equal(t, -3, stat.FailedDocs[1].Tag)
+	})
+}
+
+func TestBulkIndexerPopulateFailedDocsOnRequestFailure(t *testing.T) {
+	wantWholeBulk := func(status int, tags ...int) docappender.BulkIndexerResponseStat {
+		failed := make([]docappender.BulkIndexerResponseItem, len(tags))
+		for i, tag := range tags {
+			failed[i] = docappender.BulkIndexerResponseItem{
+				Position: i,
+				Tag:      tag,
+				Status:   status,
+			}
+		}
+		return docappender.BulkIndexerResponseStat{FailedDocs: failed}
+	}
+
+	t.Run("transport error with pending retries and AddBuffer", func(t *testing.T) {
+		for _, optIn := range []bool{false, true} {
+			for _, compression := range []int{gzip.NoCompression, gzip.BestSpeed} {
+				t.Run(fmt.Sprintf("opt_in=%t/compression=%d", optIn, compression), func(t *testing.T) {
+					var calls atomic.Int32
+					transportErr := errors.New("connection reset")
+					client := performFunc(func(*http.Request) (*http.Response, error) {
+						if calls.Add(1) == 1 {
+							const body = `{"items":[{"create":{"status":201}},{"create":{"status":429}},{"create":{"status":429}},{"create":{"status":400}}]}`
+							return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+						}
+						return nil, transportErr
+					})
+					bi, err := docappender.NewBulkIndexer(docappender.BulkIndexerConfig{
+						Client:                             client,
+						CompressionLevel:                   compression,
+						MaxDocumentRetries:                 1,
+						PopulateFailedDocsInput:            true,
+						PopulateIndexStats:                 true,
+						PopulateFailedDocsOnRequestFailure: optIn,
+					})
+					require.NoError(t, err)
+
+					addTaggedDoc(t, bi, "a", 1)
+					require.NoError(t, bi.AddBuffer(ndjsonBuffer{
+						Reader: strings.NewReader("{\"create\":{\"_index\":\"idx\"}}\n{\"id\":\"buf\"}\n"),
+						items:  1,
+					}))
+					addTaggedDoc(t, bi, "c", 3)
+					addTaggedDoc(t, bi, "d", 4)
+
+					stat := flushNoError(t, bi)
+					assert.EqualValues(t, 2, stat.RetriedDocs)
+					require.Len(t, stat.FailedDocs, 1)
+					assert.Equal(t, 4, stat.FailedDocs[0].Tag)
+
+					// Pending retries are pos 0 (buf, tag 0) and pos 1 (c, tag 3).
+					addTaggedDoc(t, bi, "e", -5)
+					stat, err = bi.Flush(t.Context())
+					require.ErrorIs(t, err, transportErr)
+					assert.Zero(t, bi.Items())
+					if optIn {
+						assert.Equal(t, wantWholeBulk(0, 0, 3, -5), stat)
+					} else {
+						assert.Equal(t, docappender.BulkIndexerResponseStat{}, stat)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("413 with unreadable body", func(t *testing.T) {
+		for _, optIn := range []bool{false, true} {
+			t.Run(fmt.Sprintf("opt_in=%t", optIn), func(t *testing.T) {
+				body := io.MultiReader(strings.NewReader(`{"error":`), iotest.ErrReader(io.ErrUnexpectedEOF))
+				bi, err := docappender.NewBulkIndexer(docappender.BulkIndexerConfig{
+					Client:                             respondWith(http.StatusRequestEntityTooLarge, body),
+					PopulateFailedDocsInput:            true,
+					PopulateFailedDocsOnRequestFailure: optIn,
+				})
+				require.NoError(t, err)
+				addTaggedDoc(t, bi, "a", 11)
+				addTaggedDoc(t, bi, "b", 12)
+
+				stat, err := bi.Flush(t.Context())
+				var flushErr docappender.ErrorFlushFailed
+				require.ErrorAs(t, err, &flushErr)
+				assert.Equal(t, http.StatusRequestEntityTooLarge, flushErr.StatusCode())
+				assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				assert.Zero(t, bi.Items())
+				if optIn {
+					assert.Equal(t, wantWholeBulk(http.StatusRequestEntityTooLarge, 11, 12), stat)
+				} else {
+					assert.Equal(t, docappender.BulkIndexerResponseStat{}, stat)
+				}
+			})
+		}
+	})
+
+	t.Run("partial decode discards partial stats and redacts reason", func(t *testing.T) {
+		const body = `{"items":[
+			{"create":{"_index":"idx","status":201,"failure_store":"used"}},
+			{"create":{"_index":"idx","status":400,"error":{"type":"parse","reason":"source text"}}},
+			{"create":{"status":!}}]}`
+		for _, optIn := range []bool{false, true} {
+			t.Run(fmt.Sprintf("opt_in=%t", optIn), func(t *testing.T) {
+				bi, err := docappender.NewBulkIndexer(docappender.BulkIndexerConfig{
+					Client:                             respondWith(http.StatusOK, strings.NewReader(body)),
+					PopulateIndexStats:                 true,
+					PopulateFailedDocsInput:            true,
+					PopulateFailedDocsOnRequestFailure: optIn,
+				})
+				require.NoError(t, err)
+				addTaggedDoc(t, bi, "a", 16)
+				addTaggedDoc(t, bi, "b", 17)
+				addTaggedDoc(t, bi, "c", 18)
+
+				stat, err := bi.Flush(t.Context())
+				require.ErrorContains(t, err, "error decoding bulk response")
+				assert.NotContains(t, err.Error(), "source text")
+				assert.Zero(t, bi.Items())
+				if optIn {
+					assert.Equal(t, wantWholeBulk(0, 16, 17, 18), stat)
+				} else {
+					assert.Equal(t, docappender.BulkIndexerResponseStat{}, stat)
+				}
+			})
+		}
+	})
+
+	t.Run("validation errors", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			filterPath string
+			tags       []int
+			body       string
+			wantErr    string
+		}{
+			{"extra failed item", "", []int{21}, `{"items":[{"create":{"status":201}},{"create":{"status":429}}]}`, "item count 2 does not match document count 1"},
+			{"missing items with custom FilterPath", "items.*.error", []int{21}, `{}`, "item count 0 does not match document count 1"},
+			{"partial items with custom FilterPath", "items.*.error", []int{21, 22}, `{"items":[{"create":{"status":400,"error":{"type":"parse"}}}]}`, "item count 1 does not match document count 2"},
+			{"missing status with custom FilterPath", "items.*._index", []int{21}, `{"items":[{"create":{"_index":"idx"}}]}`, "item 0 has no status"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bi, err := docappender.NewBulkIndexer(docappender.BulkIndexerConfig{
+					Client:                             respondWith(http.StatusOK, strings.NewReader(tc.body)),
+					FilterPath:                         tc.filterPath,
+					PopulateFailedDocsOnRequestFailure: true,
+				})
+				require.NoError(t, err)
+				for i, tag := range tc.tags {
+					addTaggedDoc(t, bi, fmt.Sprintf("doc-%d", i), tag)
+				}
+
+				stat, err := bi.Flush(t.Context())
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.Zero(t, bi.Items())
+				assert.Equal(t, wantWholeBulk(0, tc.tags...), stat)
+			})
+		}
+	})
+
+	t.Run("tagged batch with custom FilterPath", func(t *testing.T) {
+		t.Run("rejects partial response", func(t *testing.T) {
+			// When the first document succeeds and is omitted by FilterPath, the
+			// second document arrives at index 0; accepting it would attach tag 10
+			// to doc 2.
+			const body = `{"items":[{"create":{"status":400,"error":{"type":"parse"}}}]}`
+			bi, err := docappender.NewBulkIndexer(docappender.BulkIndexerConfig{
+				Client:     respondWith(http.StatusOK, strings.NewReader(body)),
+				FilterPath: "items.*.error",
+			})
+			require.NoError(t, err)
+			addTaggedDoc(t, bi, "a", 10)
+			addTaggedDoc(t, bi, "b", 20)
+
+			stat, err := bi.Flush(t.Context())
+			require.ErrorContains(t, err, "item count 1 does not match document count 2")
+			assert.Equal(t, docappender.BulkIndexerResponseStat{}, stat)
+			assert.Zero(t, bi.Items())
+		})
+
+		t.Run("accepts full status response", func(t *testing.T) {
+			const body = `{"items":[{"create":{"status":201}},{"create":{"status":400,"error":{"type":"parse"}}}]}`
+			bi, err := docappender.NewBulkIndexer(docappender.BulkIndexerConfig{
+				Client:     respondWith(http.StatusOK, strings.NewReader(body)),
+				FilterPath: "items.*.status,items.*.error",
+			})
+			require.NoError(t, err)
+			addTaggedDoc(t, bi, "a", 10)
+			addTaggedDoc(t, bi, "b", 20)
+
+			stat := flushNoError(t, bi)
+			assert.EqualValues(t, 1, stat.Indexed)
+			require.Len(t, stat.FailedDocs, 1)
+			assert.Equal(t, 1, stat.FailedDocs[0].Position)
+			assert.Equal(t, 20, stat.FailedDocs[0].Tag)
+		})
+	})
+
+	t.Run("post-decode extraction error", func(t *testing.T) {
+		const deleteLine = `{"delete":{"_index":"idx","_id":"1"}}` + "\n"
+		const response = `{"items":[{"delete":{"status":200}},{"create":{"status":429}}]}`
+		for _, compression := range []int{gzip.NoCompression, gzip.BestSpeed} {
+			t.Run(fmt.Sprintf("compression=%d", compression), func(t *testing.T) {
+				bi, err := docappender.NewBulkIndexer(docappender.BulkIndexerConfig{
+					Client:                             respondWith(http.StatusOK, strings.NewReader(response)),
+					CompressionLevel:                   compression,
+					MaxDocumentRetries:                 1,
+					PopulateFailedDocsInput:            true,
+					PopulateIndexStats:                 true,
+					PopulateFailedDocsOnRequestFailure: true,
+				})
+				require.NoError(t, err)
+				require.NoError(t, bi.AddBuffer(ndjsonBuffer{strings.NewReader(deleteLine), 1}))
+				addTaggedDoc(t, bi, "b", 42)
+
+				stat, err := bi.Flush(t.Context())
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				assert.Zero(t, bi.Items())
+				assert.Equal(t, wantWholeBulk(0, 0, 42), stat)
+			})
+		}
+	})
+}
+
+func TestBulkIndexerTagsClearedOnResetAndPoolReuse(t *testing.T) {
+	const ok, bad, tooMany = http.StatusCreated, http.StatusBadRequest, http.StatusTooManyRequests
+
+	reply413 := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+	}
+	replyAbort := func(w http.ResponseWriter, r *http.Request) {
+		panic(http.ErrAbortHandler)
+	}
+
+	cases := []struct {
+		name     string
+		resetBuf bool
+		failWith http.HandlerFunc
+		usePool  bool
+	}{
+		{name: "ResetBuf", resetBuf: true},
+		{name: "413", failWith: reply413},
+		{name: "transport", failWith: replyAbort},
+		{name: "pool", failWith: reply413, usePool: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var replies []http.HandlerFunc
+			if !tc.resetBuf {
+				replies = append(replies, documentStatuses(t, []string{"a", "b"}, ok, tooMany), tc.failWith)
+			}
+			replies = append(replies, documentStatuses(t, []string{"c", "d"}, bad, bad))
+
+			cfg := bulkReplies(t, replies...)
+			cfg.MaxDocumentRetries = 1
+			cfg.PopulateFailedDocsOnRequestFailure = true
+
+			var pool *docappender.BulkIndexerPool
+			var bi *docappender.BulkIndexer
+			var err error
+			if tc.usePool {
+				pool = docappender.NewBulkIndexerPool(1, 1, 1, cfg)
+				pool.Register("first")
+				pool.Register("next")
+				bi, err = pool.Get(t.Context(), "first")
+			} else {
+				bi, err = docappender.NewBulkIndexer(cfg)
+			}
+			require.NoError(t, err)
+
+			addTaggedDoc(t, bi, "a", 101)
+			addTaggedDoc(t, bi, "b", 102)
+			if tc.resetBuf {
+				bi.ResetBuf()
+			} else {
+				require.EqualValues(t, 1, flushNoError(t, bi).RetriedDocs)
+				stat, err := bi.Flush(t.Context())
+				require.Error(t, err)
+				require.Len(t, stat.FailedDocs, 1)
+				assert.Equal(t, 102, stat.FailedDocs[0].Tag)
+			}
+			require.Zero(t, bi.Items())
+
+			if pool != nil {
+				pool.Put("first", bi)
+				bi, err = pool.Get(t.Context(), "next")
+				require.NoError(t, err)
+				defer pool.Put("next", bi)
+			}
+
+			addTaggedDoc(t, bi, "c", 0)
+			addTaggedDoc(t, bi, "d", 200)
+			stat := flushNoError(t, bi)
+			require.Len(t, stat.FailedDocs, 2)
+			assert.Equal(t, 0, stat.FailedDocs[0].Tag)
+			assert.Equal(t, 200, stat.FailedDocs[1].Tag)
+		})
+	}
+}
+
+func TestBulkIndexerPreSendFailureRetainsBuffer(t *testing.T) {
+	for _, compression := range []int{gzip.NoCompression, gzip.BestSpeed} {
+		t.Run(fmt.Sprintf("compression=%d", compression), func(t *testing.T) {
+			cfg := bulkReplies(t, documentStatuses(t, []string{"a", "b", "c"}, http.StatusBadRequest, http.StatusCreated, http.StatusBadRequest))
+			cfg.CompressionLevel = compression
+			cfg.PopulateFailedDocsOnRequestFailure = true
+
+			bi, err := docappender.NewBulkIndexer(cfg)
+			require.NoError(t, err)
+			addTaggedDoc(t, bi, "a", 55)
+			addTaggedDoc(t, bi, "b", 56)
+
+			var nilCtx context.Context
+			stat, err := bi.Flush(nilCtx)
+			require.ErrorContains(t, err, "failed to create bulk index request")
+			assert.Equal(t, docappender.BulkIndexerResponseStat{}, stat)
+			assert.Equal(t, 2, bi.Items())
+
+			// Buffer remains writable (including gzip) and retained items flush next.
+			addTaggedDoc(t, bi, "c", 57)
+			stat = flushNoError(t, bi)
+			assert.EqualValues(t, 1, stat.Indexed)
+			require.Len(t, stat.FailedDocs, 2)
+			assert.Equal(t, 0, stat.FailedDocs[0].Position)
+			assert.Equal(t, 55, stat.FailedDocs[0].Tag)
+			assert.Equal(t, 2, stat.FailedDocs[1].Position)
+			assert.Equal(t, 57, stat.FailedDocs[1].Tag)
+			assert.Zero(t, bi.Items())
+		})
+	}
+}
+
+type drainingBuffer struct {
+	data  string
+	items int
+}
+
+func (d *drainingBuffer) WriteTo(w io.Writer) (int64, error) {
+	n, err := io.WriteString(w, d.data)
+	d.items = 0
+	return int64(n), err
+}
+
+func (d *drainingBuffer) ItemCount() int {
+	return d.items
+}
+
+func TestBulkIndexerAddBufferItemCount(t *testing.T) {
+	t.Run("draining buffer preserves count and tag positions", func(t *testing.T) {
+		cfg := bulkReplies(t, documentStatuses(t, []string{"buf", "tagged"}, http.StatusBadRequest, http.StatusBadRequest))
+		bi, err := docappender.NewBulkIndexer(cfg)
+		require.NoError(t, err)
+
+		buf := &drainingBuffer{
+			data:  "{\"create\":{\"_index\":\"idx\"}}\n{\"id\":\"buf\"}\n",
+			items: 1,
+		}
+		require.NoError(t, bi.AddBuffer(buf))
+		assert.Equal(t, 1, bi.Items())
+		addTaggedDoc(t, bi, "tagged", 99)
+
+		stat := flushNoError(t, bi)
+		require.Len(t, stat.FailedDocs, 2)
+		assert.Equal(t, 0, stat.FailedDocs[0].Position)
+		assert.Equal(t, 0, stat.FailedDocs[0].Tag)
+		assert.Equal(t, 1, stat.FailedDocs[1].Position)
+		assert.Equal(t, 99, stat.FailedDocs[1].Tag)
+	})
+
+	t.Run("negative item count rejected", func(t *testing.T) {
+		bi, err := docappender.NewBulkIndexer(bulkReplies(t))
+		require.NoError(t, err)
+		err = bi.AddBuffer(ndjsonBuffer{Reader: strings.NewReader(""), items: -1})
+		require.ErrorContains(t, err, "invalid bulk indexer buffer item count")
+		assert.Zero(t, bi.Items())
+	})
+}
