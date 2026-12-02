@@ -78,7 +78,11 @@ type BulkIndexer struct {
 	// buffer, by position. Flush writes the retried documents first, so they
 	// are the first len(retryCounts) documents; documents added later have no
 	// entry. resetBuf drops the counts with the buffer.
-	retryCounts       []int
+	retryCounts []int
+	// tags holds caller-set tags by buffer position. It stays nil until a
+	// non-zero tag is added, so len(tags) <= itemsAdded and any position past
+	// len(tags) has tag 0. resetBuf drops it with the buffer.
+	tags              []int
 	requireDataStream bool
 }
 
@@ -143,6 +147,9 @@ type BulkIndexerResponseItem struct {
 	Status int    `json:"status"`
 
 	Position int
+	// Tag is the BulkIndexerItem.Tag of the failed document, carried across
+	// retries. Documents added with AddBuffer get 0.
+	Tag int `json:"-"`
 
 	Error struct {
 		Type   string `json:"type"`
@@ -389,10 +396,11 @@ func (b *BulkIndexer) ResetBuf() {
 	b.resetBuf()
 }
 
-// resetBuf discards the buffered documents and their retry counts.
+// resetBuf discards the buffered documents, their tags, and their retry counts.
 func (b *BulkIndexer) resetBuf() {
 	b.itemsAdded = 0
 	b.retryCounts = nil
+	b.tags = nil
 	b.writer.bytesWritten = 0
 	b.buf.Reset()
 	if b.gzipw != nil {
@@ -433,6 +441,12 @@ type BulkIndexerItem struct {
 	Body              io.WriterTo
 	DynamicTemplates  map[string]string
 	RequireDataStream bool
+	// Tag is returned unchanged in BulkIndexerResponseItem.Tag if the document
+	// fails, also after retries. Setting a non-zero Tag requires the bulk
+	// response to include one item with a status per sent document, even with
+	// a custom FilterPath; otherwise Flush returns an error and drops the
+	// batch, even if Elasticsearch indexed it.
+	Tag int
 }
 
 // Add encodes an item in the buffer.
@@ -462,8 +476,27 @@ func (b *BulkIndexer) Add(item BulkIndexerItem) error {
 	if _, err := b.writer.Write([]byte("\n")); err != nil {
 		return fmt.Errorf("failed to write newline: %w", err)
 	}
-	b.itemsAdded++
+	b.appendItem(item.Tag)
 	return nil
+}
+
+// appendItem records a buffered item at the current position, storing its tag
+// lazily so untagged bulks leave b.tags nil.
+func (b *BulkIndexer) appendItem(tag int) {
+	if tag != 0 {
+		if gap := b.itemsAdded - len(b.tags); gap > 0 {
+			b.tags = append(b.tags, make([]int, gap)...)
+		}
+		b.tags = append(b.tags, tag)
+	}
+	b.itemsAdded++
+}
+
+func tagAt(tags []int, pos int) int {
+	if pos < len(tags) {
+		return tags[pos]
+	}
+	return 0
 }
 
 func (b *BulkIndexer) writeMeta(
@@ -538,20 +571,29 @@ func (b *BulkIndexer) newBulkIndexRequest(ctx context.Context) (*http.Request, e
 // and when they are ready to be sent to Elasticsearch, AddBuffer loads them
 // into the indexer in a single write before calling Flush.
 func (b *BulkIndexer) AddBuffer(buf BulkIndexerBuffer) error {
-	if buf.ItemCount() == 0 {
+	count := buf.ItemCount()
+	if count < 0 {
+		return fmt.Errorf("invalid bulk indexer buffer item count: %d", count)
+	}
+	if count == 0 {
 		return nil
 	}
 	if _, err := buf.WriteTo(b.writer); err != nil {
 		return fmt.Errorf("failed to write bulk indexer buffer: %w", err)
 	}
-	b.itemsAdded += buf.ItemCount()
+	b.itemsAdded += count
 	return nil
 }
 
-// Flush executes a bulk request if there are any items buffered, and clears out the buffer.
+// Flush executes a bulk request if there are any items buffered, and clears out
+// the buffer. When PopulateFailedDocsOnRequestFailure is enabled, FailedDocs in
+// the returned stat can be non-empty even when err is non-nil.
 func (b *BulkIndexer) Flush(ctx context.Context) (BulkIndexerResponseStat, error) {
 	if b.itemsAdded == 0 {
 		return BulkIndexerResponseStat{}, nil
+	}
+	if ctx == nil {
+		return BulkIndexerResponseStat{}, errors.New("failed to create bulk index request: nil context")
 	}
 
 	if b.gzipw != nil {
@@ -570,12 +612,13 @@ func (b *BulkIndexer) Flush(ctx context.Context) (BulkIndexerResponseStat, error
 	}
 
 	sentItems := b.itemsAdded
+	sentTags := b.tags
 	bytesFlushed := b.buf.Len()
 	bytesUncompFlushed := b.writer.bytesWritten
 	res, err := b.config.Client.Perform(req)
 	if err != nil {
 		b.resetBuf()
-		return BulkIndexerResponseStat{}, fmt.Errorf("failed to execute the request: %w", err)
+		return b.requestFailedStat(sentItems, sentTags, 0), fmt.Errorf("failed to execute the request: %w", err)
 	}
 	defer res.Body.Close()
 
@@ -593,21 +636,23 @@ func (b *BulkIndexer) Flush(ctx context.Context) (BulkIndexerResponseStat, error
 	b.bytesUncompFlushed = bytesUncompFlushed
 	redact := b.config.IncludeSourceOnError == Unset
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return BulkIndexerResponseStat{}, flushResponseError(res, redact)
+		return b.requestFailedStat(sentItems, sentTags, res.StatusCode), flushResponseError(res, redact)
 	}
 
 	var resp BulkIndexerResponseStat
 	if b.config.PopulateIndexStats {
 		resp.IndexStats = make(map[string]BulkIndexerIndexStat)
 	}
-	// A custom filter path can omit items or their status.
-	fullResponse := b.config.FilterPath == ""
+	// A custom filter path can omit items or statuses unless
+	// PopulateFailedDocsOnRequestFailure is on or the batch has tags, both of
+	// which rely on one positional status per sent document.
+	fullResponse := b.config.FilterPath == "" || b.config.PopulateFailedDocsOnRequestFailure || len(sentTags) > 0
 	decodedItems, err := readBulkResponse(res.Body, &resp, fullResponse, redact)
 	if err != nil {
-		return BulkIndexerResponseStat{}, fmt.Errorf("error decoding bulk response: %w", err)
+		return b.requestFailedStat(sentItems, sentTags, 0), fmt.Errorf("error decoding bulk response: %w", err)
 	}
 	if decodedItems > sentItems || (fullResponse && decodedItems != sentItems) {
-		return BulkIndexerResponseStat{}, fmt.Errorf(
+		return b.requestFailedStat(sentItems, sentTags, 0), fmt.Errorf(
 			"invalid bulk response: item count %d does not match document count %d", decodedItems, sentItems,
 		)
 	}
@@ -617,124 +662,16 @@ func (b *BulkIndexer) Flush(ctx context.Context) (BulkIndexerResponseStat, error
 			resp.FailedDocs[i].Error.Reason = ""
 		}
 	}
+	if len(sentTags) > 0 {
+		for i := range resp.FailedDocs {
+			resp.FailedDocs[i].Tag = tagAt(sentTags, resp.FailedDocs[i].Position)
+		}
+	}
 
-	if b.config.MaxDocumentRetries > 0 || b.config.PopulateFailedDocsInput {
-		if len(resp.FailedDocs) > 0 {
-			// Retries write to b.buf, so the scan needs its own copy of the request.
-			buf := bytes.Clone(bodyBuf)
-			var gr *gzip.Reader
-			var scratch []byte
-			if b.gzipw != nil {
-				gr, err = gzip.NewReader(bytes.NewReader(buf))
-				if err != nil {
-					return BulkIndexerResponseStat{}, fmt.Errorf("failed to decompress request body: %w", err)
-				}
-				defer gr.Close()
-				buf = nil
-				scratch = make([]byte, 4096)
-			}
-
-			// Failed documents arrive in request order, so scan the body once.
-			// Write a contiguous slice for the part of each chunk to copy.
-			line := 0
-			advance := func(to io.Writer, targetLine int) error {
-				for line < targetLine {
-					if len(buf) == 0 {
-						if gr == nil {
-							return io.ErrUnexpectedEOF
-						}
-						n, err := gr.Read(scratch)
-						if err == io.EOF && n == 0 {
-							return io.ErrUnexpectedEOF
-						}
-						if err != nil && err != io.EOF {
-							return err
-						}
-						buf = scratch[:n]
-					}
-
-					end := 0
-					for line < targetLine {
-						n := bytes.IndexByte(buf[end:], '\n')
-						if n == -1 {
-							end = len(buf)
-							break
-						}
-						end += n + 1
-						line++
-					}
-					if to != nil {
-						if _, err := to.Write(buf[:end]); err != nil {
-							return err
-						}
-					}
-					buf = buf[end:]
-				}
-				return nil
-			}
-
-			// Each document uses two lines: the action and the source.
-			writeItemAtPos := func(to io.Writer, pos int) error {
-				err := advance(nil, pos*2)
-				if err == nil {
-					err = advance(to, pos*2+2)
-				}
-				if err != nil {
-					return fmt.Errorf("failed to extract document at position %d: %w", pos, err)
-				}
-				return nil
-			}
-
-			var inputBuf bytes.Buffer
-			nonRetriable := resp.FailedDocs[:0]
-			appendNonRetriable := func(item BulkIndexerResponseItem) error {
-				if b.config.PopulateFailedDocsInput {
-					inputBuf.Reset()
-					if err := writeItemAtPos(&inputBuf, item.Position); err != nil {
-						return err
-					}
-					item.Input = inputBuf.String()
-				}
-				nonRetriable = append(nonRetriable, item)
-				return nil
-			}
-
-			for _, item := range resp.FailedDocs {
-				if b.config.MaxDocumentRetries > 0 && b.shouldRetryOnStatus(item.Status) {
-					count := 1
-					if item.Position < len(sentRetryCounts) {
-						count += sentRetryCounts[item.Position]
-					}
-					// check if we are above the maxDocumentRetry setting
-					if count > b.config.MaxDocumentRetries {
-						// do not retry, return the document as failed
-						if err := appendNonRetriable(item); err != nil {
-							b.resetBuf()
-							return BulkIndexerResponseStat{}, err
-						}
-						continue
-					}
-					if err := writeItemAtPos(b.writer, item.Position); err != nil {
-						b.resetBuf()
-						return BulkIndexerResponseStat{}, err
-					}
-					// Record the count only for a document that is in the buffer.
-					b.retryCounts = append(b.retryCounts, count)
-					b.itemsAdded++
-					resp.RetriedDocs++
-					if resp.GreatestRetry < count {
-						resp.GreatestRetry = count
-					}
-				} else {
-					// If it's not a retriable error, treat the document as failed
-					if err := appendNonRetriable(item); err != nil {
-						b.resetBuf()
-						return BulkIndexerResponseStat{}, err
-					}
-				}
-			}
-
-			resp.FailedDocs = nonRetriable
+	if (b.config.MaxDocumentRetries > 0 || b.config.PopulateFailedDocsInput) && len(resp.FailedDocs) > 0 {
+		if err := b.processFailedDocs(&resp, bodyBuf, sentRetryCounts); err != nil {
+			b.resetBuf()
+			return b.requestFailedStat(sentItems, sentTags, 0), err
 		}
 	}
 
@@ -749,6 +686,141 @@ func (b *BulkIndexer) Flush(ctx context.Context) (BulkIndexerResponseStat, error
 	}
 
 	return resp, nil
+}
+
+// processFailedDocs extracts failed document inputs and re-queues retriable
+// documents into b's buffer. On error, the caller must call resetBuf to discard
+// any partially queued retries.
+func (b *BulkIndexer) processFailedDocs(resp *BulkIndexerResponseStat, bodyBuf []byte, sentRetryCounts []int) error {
+	// Retries write to b.buf, so the scan needs its own copy of the request.
+	buf := bytes.Clone(bodyBuf)
+	var gr *gzip.Reader
+	var scratch []byte
+	if b.gzipw != nil {
+		var err error
+		gr, err = gzip.NewReader(bytes.NewReader(buf))
+		if err != nil {
+			return fmt.Errorf("failed to decompress request body: %w", err)
+		}
+		defer gr.Close()
+		buf = nil
+		scratch = make([]byte, 4096)
+	}
+
+	// Failed documents arrive in request order, so scan the body once.
+	// Write a contiguous slice for the part of each chunk to copy.
+	line := 0
+	advance := func(to io.Writer, targetLine int) error {
+		for line < targetLine {
+			if len(buf) == 0 {
+				if gr == nil {
+					return io.ErrUnexpectedEOF
+				}
+				n, err := gr.Read(scratch)
+				if err == io.EOF && n == 0 {
+					return io.ErrUnexpectedEOF
+				}
+				if err != nil && err != io.EOF {
+					return err
+				}
+				buf = scratch[:n]
+			}
+
+			end := 0
+			for line < targetLine {
+				n := bytes.IndexByte(buf[end:], '\n')
+				if n == -1 {
+					end = len(buf)
+					break
+				}
+				end += n + 1
+				line++
+			}
+			if to != nil {
+				if _, err := to.Write(buf[:end]); err != nil {
+					return err
+				}
+			}
+			buf = buf[end:]
+		}
+		return nil
+	}
+
+	// Each document uses two lines: the action and the source.
+	writeItemAtPos := func(to io.Writer, pos int) error {
+		err := advance(nil, pos*2)
+		if err == nil {
+			err = advance(to, pos*2+2)
+		}
+		if err != nil {
+			return fmt.Errorf("failed to extract document at position %d: %w", pos, err)
+		}
+		return nil
+	}
+
+	var inputBuf bytes.Buffer
+	nonRetriable := resp.FailedDocs[:0]
+	appendNonRetriable := func(item BulkIndexerResponseItem) error {
+		if b.config.PopulateFailedDocsInput {
+			inputBuf.Reset()
+			if err := writeItemAtPos(&inputBuf, item.Position); err != nil {
+				return err
+			}
+			item.Input = inputBuf.String()
+		}
+		nonRetriable = append(nonRetriable, item)
+		return nil
+	}
+
+	for _, item := range resp.FailedDocs {
+		if b.config.MaxDocumentRetries > 0 && b.shouldRetryOnStatus(item.Status) {
+			count := 1
+			if item.Position < len(sentRetryCounts) {
+				count += sentRetryCounts[item.Position]
+			}
+			// check if we are above the maxDocumentRetry setting
+			if count > b.config.MaxDocumentRetries {
+				// do not retry, return the document as failed
+				if err := appendNonRetriable(item); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := writeItemAtPos(b.writer, item.Position); err != nil {
+				return err
+			}
+			// Record the retry state only for a document that is in the buffer.
+			b.retryCounts = append(b.retryCounts, count)
+			b.appendItem(item.Tag)
+			resp.RetriedDocs++
+			if resp.GreatestRetry < count {
+				resp.GreatestRetry = count
+			}
+		} else {
+			// If it's not a retriable error, treat the document as failed
+			if err := appendNonRetriable(item); err != nil {
+				return err
+			}
+		}
+	}
+
+	resp.FailedDocs = nonRetriable
+	return nil
+}
+
+func (b *BulkIndexer) requestFailedStat(sentItems int, sentTags []int, status int) BulkIndexerResponseStat {
+	if !b.config.PopulateFailedDocsOnRequestFailure {
+		return BulkIndexerResponseStat{}
+	}
+	failed := make([]BulkIndexerResponseItem, sentItems)
+	for i := range failed {
+		failed[i] = BulkIndexerResponseItem{
+			Position: i,
+			Tag:      tagAt(sentTags, i),
+			Status:   status,
+		}
+	}
+	return BulkIndexerResponseStat{FailedDocs: failed}
 }
 
 func flushResponseError(res *http.Response, redact bool) error {
@@ -822,7 +894,8 @@ func (e ErrorFlushFailed) Error() string {
 // use this function rather than duplicating the encoding logic.
 //
 // An empty item.Action defaults to ActionCreate. An unrecognised action returns
-// an error and nothing is written to w.
+// an error and nothing is written to w. item.Tag is ignored because it is not
+// part of the bulk wire format.
 func WriteItemMeta(w io.Writer, item BulkIndexerItem) (int, error) {
 	action := item.Action
 	if action == "" {
