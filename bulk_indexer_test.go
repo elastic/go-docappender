@@ -216,6 +216,47 @@ func TestDynamicTemplates(t *testing.T) {
 	require.Equal(t, int64(2), stat.Indexed)
 }
 
+func TestDynamicTemplateParams(t *testing.T) {
+	client := docappendertest.NewMockElasticsearchClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_, meta, result, _ := docappendertest.DecodeBulkRequestWithStatsAndMeta(r)
+		var params []map[string]map[string]string
+		for _, m := range meta {
+			params = append(params, m.DynamicTemplateParams)
+		}
+		require.Equal(t, []map[string]map[string]string{
+			{"one": {"two": "three"}},
+			{"four": {"five": "six"}},
+		}, params)
+		json.NewEncoder(w).Encode(result)
+	})
+	indexer, err := docappender.NewBulkIndexer(docappender.BulkIndexerConfig{
+		Client: client,
+	})
+	require.NoError(t, err)
+
+	err = indexer.Add(docappender.BulkIndexerItem{
+		Index: "testidx",
+		Body: newJSONReader(map[string]any{
+			"@timestamp": time.Now().Format(docappendertest.TimestampFormat),
+		}),
+		DynamicTemplateParams: map[string]map[string]string{"one": {"two": "three"}},
+	})
+	require.NoError(t, err)
+
+	err = indexer.Add(docappender.BulkIndexerItem{
+		Index: "testidx",
+		Body: newJSONReader(map[string]any{
+			"@timestamp": time.Now().Format(docappendertest.TimestampFormat),
+		}),
+		DynamicTemplateParams: map[string]map[string]string{"four": {"five": "six"}},
+	})
+	require.NoError(t, err)
+
+	stat, err := indexer.Flush(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, int64(2), stat.Indexed)
+}
+
 func TestPipeline(t *testing.T) {
 	client := docappendertest.NewMockElasticsearchClient(t, func(w http.ResponseWriter, r *http.Request) {
 		_, result, _, _, pipelines := docappendertest.DecodeBulkRequestWithStatsAndDynamicTemplatesAndPipelines(r)
@@ -266,7 +307,6 @@ func TestQueryParams(t *testing.T) {
 		_, result, _, _, _ := docappendertest.DecodeBulkRequestWithStatsAndDynamicTemplatesAndPipelines(r)
 		err := json.NewEncoder(w).Encode(result)
 		require.NoError(t, err)
-
 	})
 
 	indexer, err := docappender.NewBulkIndexer(docappender.BulkIndexerConfig{
