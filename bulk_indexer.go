@@ -434,13 +434,19 @@ func (b *BulkIndexer) BytesUncompressedFlushed() int {
 }
 
 type BulkIndexerItem struct {
-	Index             string
-	DocumentID        string
-	Pipeline          string
-	Action            string
-	Body              io.WriterTo
-	DynamicTemplates  map[string]string
-	RequireDataStream bool
+	Index            string
+	DocumentID       string
+	Pipeline         string
+	Action           string
+	Body             io.WriterTo
+	DynamicTemplates map[string]string
+	// DynamicTemplateParams maps a field path to a set of parameters for its
+	// dynamic template (e.g. {"metrics.foo.bar":{"unit":"{percentage}"}}).
+	//
+	// Requires Elasticsearch >= v9.3.0. Older versions do not recognize
+	// `dynamic_template_params` bulk action field.
+	DynamicTemplateParams map[string]map[string]string
+	RequireDataStream     bool
 	// Tag is returned unchanged in BulkIndexerResponseItem.Tag if the document
 	// fails, also after retries. Setting a non-zero Tag requires the bulk
 	// response to include one item with a status per sent document, even with
@@ -468,6 +474,7 @@ func (b *BulkIndexer) Add(item BulkIndexerItem) error {
 		item.Pipeline,
 		action,
 		item.DynamicTemplates,
+		item.DynamicTemplateParams,
 		item.RequireDataStream,
 	)
 	if _, err := item.Body.WriteTo(b.writer); err != nil {
@@ -502,6 +509,7 @@ func tagAt(tags []int, pos int) int {
 func (b *BulkIndexer) writeMeta(
 	index, documentID, pipeline, action string,
 	dynamicTemplates map[string]string,
+	dynamicTemplateParams map[string]map[string]string,
 	requireDataStream bool,
 ) {
 	writeItemMetaTo(
@@ -512,6 +520,7 @@ func (b *BulkIndexer) writeMeta(
 		pipeline,
 		action,
 		dynamicTemplates,
+		dynamicTemplateParams,
 		requireDataStream,
 	)
 }
@@ -907,7 +916,7 @@ func WriteItemMeta(w io.Writer, item BulkIndexerItem) (int, error) {
 		return 0, fmt.Errorf("%s is not a valid action", action)
 	}
 	var jsonw fastjson.Writer
-	return writeItemMetaTo(&jsonw, w, item.Index, item.DocumentID, item.Pipeline, action, item.DynamicTemplates, item.RequireDataStream)
+	return writeItemMetaTo(&jsonw, w, item.Index, item.DocumentID, item.Pipeline, action, item.DynamicTemplates, item.DynamicTemplateParams, item.RequireDataStream)
 }
 
 // writeItemMetaTo is the shared encoding kernel used by both WriteItemMeta and
@@ -919,6 +928,7 @@ func writeItemMetaTo(
 	w io.Writer,
 	index, documentID, pipeline, action string,
 	dynamicTemplates map[string]string,
+	dynamicTemplateParams map[string]map[string]string,
 	requireDataStream bool,
 ) (int, error) {
 	jsonw.RawString(`{"`)
@@ -961,6 +971,36 @@ func writeItemMetaTo(
 			jsonw.RawByte(':')
 			jsonw.String(v)
 			firstDynamicTemplate = false
+		}
+		jsonw.RawByte('}')
+		first = false
+	}
+	// dynamic_template_params requires Elasticsearch >= v9.3.0
+	if len(dynamicTemplateParams) > 0 {
+		if !first {
+			jsonw.RawByte(',')
+		}
+		jsonw.RawString(`"dynamic_template_params":{`)
+		firstDynamicTemplateParam := true
+		for field, params := range dynamicTemplateParams {
+			if !firstDynamicTemplateParam {
+				jsonw.RawByte(',')
+			}
+			jsonw.String(field)
+			jsonw.RawByte(':')
+			jsonw.RawByte('{')
+			firstDynamicTemplateParamInnerObject := true
+			for param, value := range params {
+				if !firstDynamicTemplateParamInnerObject {
+					jsonw.RawByte(',')
+				}
+				jsonw.String(param)
+				jsonw.RawByte(':')
+				jsonw.String(value)
+				firstDynamicTemplateParamInnerObject = false
+			}
+			jsonw.RawByte('}')
+			firstDynamicTemplateParam = false
 		}
 		jsonw.RawByte('}')
 		first = false
