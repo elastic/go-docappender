@@ -38,12 +38,18 @@ import (
 )
 
 type BulkRequestItemMeta struct {
-	Action            string            `json:"-"`
-	Index             string            `json:"_index"`
-	DocumentID        string            `json:"_id"`
-	Pipeline          string            `json:"pipeline"`
-	DynamicTemplates  map[string]string `json:"dynamic_templates"`
-	RequireDataStream bool              `json:"require_data_stream"`
+	Action           string            `json:"-"`
+	Index            string            `json:"_index"`
+	DocumentID       string            `json:"_id"`
+	Pipeline         string            `json:"pipeline"`
+	DynamicTemplates map[string]string `json:"dynamic_templates"`
+	// DynamicTemplateParams maps a field path to a set of parameters for its
+	// dynamic template (e.g. {"metrics.foo.bar":{"unit":"{percentage}"}}).
+	//
+	// Requires Elasticsearch >= v9.3.0. Older versions do not recognize
+	// `dynamic_template_params` bulk action field.
+	DynamicTemplateParams map[string]map[string]string `json:"dynamic_template_params"`
+	RequireDataStream     bool                         `json:"require_data_stream"`
 }
 
 // TimestampFormat holds the time format for formatting timestamps according to
@@ -95,7 +101,8 @@ func DecodeBulkRequest(r *http.Request) ([][]byte, BulkIndexerResponse) {
 func DecodeBulkRequestWithStats(r *http.Request) (
 	docs [][]byte,
 	res BulkIndexerResponse,
-	stats RequestStats) {
+	stats RequestStats,
+) {
 	indexed, result, stats, _ := DecodeBulkRequestWithStatsAndDynamicTemplates(r)
 	return indexed, result, stats
 }
@@ -118,8 +125,8 @@ func DecodeBulkRequestWithStatsAndDynamicTemplates(r *http.Request) (
 	docs [][]byte,
 	res BulkIndexerResponse,
 	stats RequestStats,
-	dynamicTemplates []map[string]string) {
-
+	dynamicTemplates []map[string]string,
+) {
 	indexed, result, stats, dynamicTemplates, _ := DecodeBulkRequestWithStatsAndDynamicTemplatesAndPipelines(r)
 	return indexed, result, stats, dynamicTemplates
 }
