@@ -38,6 +38,69 @@ const (
 	False
 )
 
+// Compression selects the algorithm used to compress bulk request bodies.
+type Compression int
+
+const (
+	// CompressionDefault uses gzip when CompressionLevel is not
+	// gzip.NoCompression, and leaves the body uncompressed when
+	// CompressionLevel is 0.
+	CompressionDefault Compression = iota
+
+	// CompressionNone leaves bulk request bodies uncompressed.
+	// CompressionLevel does not turn compression on.
+	CompressionNone
+
+	// CompressionGzip compresses bulk request bodies with gzip.
+	// CompressionLevel selects the gzip level. Level 0 (gzip.NoCompression)
+	// leaves the body uncompressed.
+	CompressionGzip
+
+	// CompressionSnappy compresses bulk request bodies with the Snappy
+	// framing format
+	// (https://github.com/google/snappy/blob/master/framing_format.txt)
+	// and sets Content-Encoding to "snappy".
+	//
+	// Elasticsearch's Netty HTTP decompressor decodes that encoding with
+	// SnappyFrameDecoder. Snappy has no compression level; CompressionLevel
+	// is ignored.
+	//
+	// Per-document retry reads the compressed request back, copies the NDJSON
+	// for the documents that will be retried, and compresses those bytes
+	// again. The reader and writer both use the framing format so that
+	// round trip preserves the original documents.
+	CompressionSnappy
+)
+
+func (c Compression) validate(level int) error {
+	switch c {
+	case CompressionDefault, CompressionNone, CompressionGzip:
+		if level < -1 || level > 9 {
+			return fmt.Errorf("expected CompressionLevel in range [-1,9], got %d", level)
+		}
+		return nil
+	case CompressionSnappy:
+		return nil
+	default:
+		return fmt.Errorf("unsupported compression %d", int(c))
+	}
+}
+
+// enabled reports whether a bulk body written with this algorithm and gzip
+// level is compressed. Level 0 disables gzip. Snappy does not use the level.
+func (c Compression) enabled(level int) bool {
+	switch c {
+	case CompressionSnappy:
+		return true
+	case CompressionNone:
+		return false
+	case CompressionDefault, CompressionGzip:
+		return level != 0
+	default:
+		return false
+	}
+}
+
 // Config holds configuration for Appender.
 type Config struct {
 	// Logger holds an optional Logger to use for logging indexing requests.
@@ -60,7 +123,13 @@ type Config struct {
 	// to 9 (gzip.BestCompression). Higher values provide greater compression, at a
 	// greater cost of CPU. The special value -1 (gzip.DefaultCompression) selects the
 	// default compression level.
+	//
+	// Ignored when Compression is CompressionSnappy or CompressionNone.
 	CompressionLevel int
+
+	// Compression selects how bulk request bodies are compressed.
+	// The zero value is CompressionDefault.
+	Compression Compression
 
 	// MaxRequests holds the maximum number of bulk index requests to execute concurrently.
 	// The maximum memory usage of Appender is thus approximately MaxRequests*FlushBytes.
@@ -287,7 +356,13 @@ type BulkIndexerConfig struct {
 	// to 9 (gzip.BestCompression). Higher values provide greater compression, at a
 	// greater cost of CPU. The special value -1 (gzip.DefaultCompression) selects the
 	// default compression level.
+	//
+	// Ignored when Compression is CompressionSnappy or CompressionNone.
 	CompressionLevel int
+
+	// Compression selects how bulk request bodies are compressed.
+	// The zero value is CompressionDefault.
+	Compression Compression
 
 	// Pipeline holds the ingest pipeline ID.
 	//
@@ -374,10 +449,8 @@ func (cfg BulkIndexerConfig) Validate() error {
 	if cfg.Client == nil {
 		errs = append(errs, fmt.Errorf("bulk_indexer: client is required"))
 	}
-	if cfg.CompressionLevel < -1 || cfg.CompressionLevel > 9 {
-		errs = append(errs, fmt.Errorf("expected CompressionLevel in range [-1,9], got %d",
-			cfg.CompressionLevel,
-		))
+	if err := cfg.Compression.validate(cfg.CompressionLevel); err != nil {
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }
@@ -390,6 +463,7 @@ func BulkIndexerConfigFrom(cl elastictransport.Interface, cfg Config) BulkIndexe
 		MaxDocumentRetries:      cfg.MaxDocumentRetries,
 		RetryOnDocumentStatus:   cfg.RetryOnDocumentStatus,
 		CompressionLevel:        cfg.CompressionLevel,
+		Compression:             cfg.Compression,
 		Pipeline:                cfg.Pipeline,
 		RequireDataStream:       cfg.RequireDataStream,
 		IncludeSourceOnError:    cfg.IncludeSourceOnError,
