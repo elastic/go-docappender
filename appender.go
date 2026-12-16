@@ -37,7 +37,21 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
+
+const maxPooledBatchCap = 256
+
+// bulkBatch carries either a single BulkIndexerItem (batch == nil) or a pooled
+// slice of items (batch != nil) through Appender.bulkItems.
+type bulkBatch struct {
+	single BulkIndexerItem
+	batch  *pooledBatch
+}
+
+type pooledBatch struct {
+	items []BulkIndexerItem
+}
 
 var (
 	// ErrClosed is returned from methods of closed Indexers.
@@ -70,7 +84,12 @@ type Appender struct {
 	client                elastictransport.Interface
 	pool                  *BulkIndexerPool
 	id                    string
-	bulkItems             chan BulkIndexerItem
+	bulkItems             chan bulkBatch
+	docSem                *semaphore.Weighted
+	queuedDocs            atomic.Int64
+	batchPool             sync.Pool
+	addCtx                context.Context
+	cancelAddCtx          context.CancelFunc
 	errgroup              errgroup.Group
 	errgroupContext       context.Context
 	cancelErrgroupContext context.CancelCauseFunc
@@ -118,13 +137,20 @@ func New(client elastictransport.Interface, cfg Config) (*Appender, error) {
 	if err := BulkIndexerConfigFrom(client, cfg).Validate(); err != nil {
 		return nil, fmt.Errorf("error creating bulk indexer: %w", err)
 	}
+	addCtx, cancelAddCtx := context.WithCancel(context.Background())
 	indexer := &Appender{
-		pool:      cfg.BulkIndexerPool,
-		config:    cfg,
-		client:    client,
-		closed:    make(chan struct{}),
-		bulkItems: make(chan BulkIndexerItem, cfg.DocumentBufferSize),
-		metrics:   ms,
+		pool:         cfg.BulkIndexerPool,
+		config:       cfg,
+		client:       client,
+		closed:       make(chan struct{}),
+		addCtx:       addCtx,
+		cancelAddCtx: cancelAddCtx,
+		bulkItems:    make(chan bulkBatch, cfg.DocumentBufferSize),
+		docSem:       semaphore.NewWeighted(int64(cfg.DocumentBufferSize)),
+		metrics:      ms,
+	}
+	indexer.batchPool.New = func() any {
+		return &pooledBatch{}
 	}
 	indexer.metricAttributeSet = metric.WithAttributeSet(indexer.config.MetricAttributes)
 	if indexer.config.MetricAttributes.Len() > 0 {
@@ -169,6 +195,7 @@ func (a *Appender) Close(ctx context.Context) error {
 	default:
 	}
 	close(a.closed)
+	a.cancelAddCtx()
 
 	// Cancel ongoing flushes/pool.Get() when ctx is cancelled.
 	ctx, cancel := context.WithCancel(ctx)
@@ -196,6 +223,45 @@ func (a *Appender) Close(ctx context.Context) error {
 	return nil
 }
 
+func (a *Appender) acquireSlots(ctx context.Context, n int64) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-a.closed:
+		return ErrClosed
+	default:
+	}
+
+	if a.docSem.TryAcquire(n) {
+		return nil
+	}
+
+	a.metrics.blockedAdd.Add(context.Background(), 1, a.metricAddOpts...)
+
+	waitCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(a.addCtx, cancel)
+	err := a.docSem.Acquire(waitCtx, n)
+	stop()
+	cancel()
+	if err != nil {
+		select {
+		case <-a.closed:
+			return ErrClosed
+		default:
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (a *Appender) putPooledBatch(pb *pooledBatch) {
+	clear(pb.items)
+	if cap(pb.items) <= maxPooledBatchCap {
+		pb.items = pb.items[:0]
+		a.batchPool.Put(pb)
+	}
+}
+
 // Add enqueues document for appending to index.
 //
 // The document body will be copied to a buffer using io.Copy, and document may
@@ -211,23 +277,26 @@ func (a *Appender) Add(ctx context.Context, index string, document io.WriterTo) 
 		return errMissingBody
 	}
 
+	if err := a.acquireSlots(ctx, 1); err != nil {
+		return err
+	}
+
 	// Send the BulkIndexerItem to the internal channel, allowing individual
 	// documents to be processed by an active bulk indexer in a dedicated
 	// goroutine, improving data locality and minimising lock contention.
-	item := BulkIndexerItem{
-		Index: index,
-		Body:  document,
+	entry := bulkBatch{
+		single: BulkIndexerItem{
+			Index: index,
+			Body:  document,
+		},
 	}
-	if len(a.bulkItems) == cap(a.bulkItems) {
-		a.metrics.blockedAdd.Add(context.Background(), 1, a.metricAddOpts...)
-	}
-
+	a.queuedDocs.Add(1)
 	select {
-	case <-ctx.Done():
-		return ctx.Err()
 	case <-a.closed:
+		a.queuedDocs.Add(-1)
+		a.docSem.Release(1)
 		return ErrClosed
-	case a.bulkItems <- item:
+	case a.bulkItems <- entry:
 	}
 
 	a.docsAdded.Add(1)
@@ -235,6 +304,84 @@ func (a *Appender) Add(ctx context.Context, index string, document io.WriterTo) 
 	a.metrics.docsActive.Add(context.Background(), 1, a.metricAddOpts...)
 
 	return nil
+}
+
+// AddBatch enqueues a batch of documents for appending to Elasticsearch in a
+// single queue operation, reducing channel contention and metric overhead
+// compared to calling Add in a loop.
+//
+// All items are validated before any are enqueued. The caller may reuse or
+// modify the items slice after AddBatch returns; each item's Body io.WriterTo
+// will be accessed asynchronously after AddBatch returns and must remain
+// accessible until its WriteTo method returns.
+//
+// AddBatch returns the number of leading items successfully enqueued alongside
+// any error. When len(items) <= DocumentBufferSize, enqueueing is all-or-nothing
+// (added is either 0 or len(items)). When len(items) > DocumentBufferSize,
+// items are enqueued in chunks up to DocumentBufferSize; on error, items[:added]
+// are already owned by the Appender and items[added:] were not enqueued.
+func (a *Appender) AddBatch(ctx context.Context, items []BulkIndexerItem) (int, error) {
+	if len(items) == 0 {
+		return 0, nil
+	}
+	for i := range items {
+		if items[i].Index == "" {
+			return 0, errMissingIndex
+		}
+		if items[i].Body == nil {
+			return 0, errMissingBody
+		}
+	}
+	if len(items) == 1 {
+		if err := a.acquireSlots(ctx, 1); err != nil {
+			return 0, err
+		}
+		entry := bulkBatch{single: items[0]}
+		a.queuedDocs.Add(1)
+		select {
+		case <-a.closed:
+			a.queuedDocs.Add(-1)
+			a.docSem.Release(1)
+			return 0, ErrClosed
+		case a.bulkItems <- entry:
+		}
+		a.docsAdded.Add(1)
+		a.metrics.docsAdded.Add(context.Background(), 1, a.metricAddOpts...)
+		a.metrics.docsActive.Add(context.Background(), 1, a.metricAddOpts...)
+		return 1, nil
+	}
+
+	maxChunk := a.config.DocumentBufferSize
+	added := 0
+	for added < len(items) {
+		end := min(added+maxChunk, len(items))
+		chunk := items[added:end]
+		n := int64(len(chunk))
+
+		if err := a.acquireSlots(ctx, n); err != nil {
+			return added, err
+		}
+
+		pb := a.batchPool.Get().(*pooledBatch)
+		pb.items = append(pb.items[:0], chunk...)
+		entry := bulkBatch{batch: pb}
+
+		a.queuedDocs.Add(n)
+		select {
+		case <-a.closed:
+			a.queuedDocs.Add(-n)
+			a.putPooledBatch(pb)
+			a.docSem.Release(n)
+			return added, ErrClosed
+		case a.bulkItems <- entry:
+		}
+
+		a.docsAdded.Add(n)
+		a.metrics.docsAdded.Add(context.Background(), n, a.metricAddOpts...)
+		a.metrics.docsActive.Add(context.Background(), n, a.metricAddOpts...)
+		added = end
+	}
+	return added, nil
 }
 
 func (a *Appender) IndexersActive() int64 {
@@ -472,10 +619,32 @@ func (a *Appender) runActiveIndexer() {
 	var timedFlush uint
 	var fullFlush uint
 	flushTimer := time.NewTimer(a.config.FlushInterval)
-	if !flushTimer.Stop() {
-		<-flushTimer.C
-	}
+	flushTimer.Stop()
 	var firstDocTS time.Time
+	flushActive := func() {
+		if active == nil {
+			return
+		}
+		indexer := active
+		active = nil
+		a.errgroup.Go(func() error {
+			var err error
+			took := timeFunc(func() {
+				err = a.flush(a.errgroupContext, indexer)
+			})
+			indexer.Reset()
+			a.pool.Put(a.id, indexer)
+			a.metrics.availableBulkRequests.Add(context.Background(), 1, a.metricAddOpts...)
+			a.metrics.inflightBulkrequests.Add(context.Background(), -1, a.metricAddOpts...)
+			a.metrics.flushDuration.Record(context.Background(), took.Seconds(),
+				a.metricRecordOpts...,
+			)
+			return err
+		})
+		a.metrics.bufferDuration.Record(context.Background(),
+			time.Since(firstDocTS).Seconds(), a.metricRecordOpts...,
+		)
+	}
 	handleBulkItem := func(item BulkIndexerItem) bool {
 		if active == nil {
 			// NOTE(marclop) Record the TS when the first document is cached.
@@ -503,6 +672,52 @@ func (a *Appender) runActiveIndexer() {
 		}
 		return true
 	}
+	handleBulkBatch := func(entry bulkBatch, draining bool) bool {
+		if entry.batch == nil {
+			a.queuedDocs.Add(-1)
+			a.docSem.Release(1)
+			if handleBulkItem(entry.single) {
+				if !draining && active.Len() >= a.config.FlushBytes {
+					fullFlush++
+					timedFlush = 0
+					flushTimer.Stop()
+					return true
+				}
+			}
+			return false
+		}
+
+		pb := entry.batch
+		n := int64(len(pb.items))
+		a.queuedDocs.Add(-n)
+		a.docSem.Release(n)
+		flushedAny := false
+		for _, item := range pb.items {
+			if !handleBulkItem(item) {
+				break
+			}
+			if !draining && active.Len() >= a.config.FlushBytes {
+				fullFlush++
+				timedFlush = 0
+				flushTimer.Stop()
+				flushActive()
+				flushedAny = true
+				if !a.config.Scaling.Disabled {
+					now := time.Now()
+					info := a.scalingInformation()
+					if a.maybeScaleUp(now, info, &fullFlush) {
+						a.metrics.activeCreated.Add(context.Background(), 1, a.metricAddOpts...)
+						a.errgroup.Go(func() error {
+							a.runActiveIndexer()
+							return nil
+						})
+					}
+				}
+			}
+		}
+		a.putPooledBatch(pb)
+		return flushedAny && active == nil
+	}
 	for !closed {
 		select {
 		case <-flushTimer.C:
@@ -514,7 +729,7 @@ func (a *Appender) runActiveIndexer() {
 			// that remain idle can be scaled down.
 			if !a.config.Scaling.Disabled && active == nil {
 				if a.scalingInformation().activeIndexers > 1 &&
-					float64(len(a.bulkItems))/float64(cap(a.bulkItems)) <= 0.05 {
+					float64(a.queuedDocs.Load())/float64(a.config.DocumentBufferSize) <= 0.05 {
 					flushTimer.Reset(a.config.Scaling.IdleInterval)
 				}
 			}
@@ -524,8 +739,8 @@ func (a *Appender) runActiveIndexer() {
 				// and then flush a last time below.
 				for len(a.bulkItems) > 0 {
 					select {
-					case item := <-a.bulkItems:
-						handleBulkItem(item)
+					case entry := <-a.bulkItems:
+						handleBulkBatch(entry, true)
 					default:
 						// Another goroutine took the item.
 					}
@@ -534,42 +749,13 @@ func (a *Appender) runActiveIndexer() {
 			case <-flushTimer.C:
 				timedFlush++
 				fullFlush = 0
-			case item := <-a.bulkItems:
-				if handleBulkItem(item) {
-					if active.Len() < a.config.FlushBytes {
-						continue
-					}
-					fullFlush++
-					timedFlush = 0
-					// The active indexer is at or exceeds the configured FlushBytes
-					// threshold, so flush it.
-					if !flushTimer.Stop() {
-						<-flushTimer.C
-					}
+			case entry := <-a.bulkItems:
+				if !handleBulkBatch(entry, false) {
+					continue
 				}
 			}
 		}
-		if active != nil {
-			indexer := active
-			active = nil
-			a.errgroup.Go(func() error {
-				var err error
-				took := timeFunc(func() {
-					err = a.flush(a.errgroupContext, indexer)
-				})
-				indexer.Reset()
-				a.pool.Put(a.id, indexer)
-				a.metrics.availableBulkRequests.Add(context.Background(), 1, a.metricAddOpts...)
-				a.metrics.inflightBulkrequests.Add(context.Background(), -1, a.metricAddOpts...)
-				a.metrics.flushDuration.Record(context.Background(), took.Seconds(),
-					a.metricRecordOpts...,
-				)
-				return err
-			})
-			a.metrics.bufferDuration.Record(context.Background(),
-				time.Since(firstDocTS).Seconds(), a.metricRecordOpts...,
-			)
-		}
+		flushActive()
 		if a.config.Scaling.Disabled {
 			continue
 		}

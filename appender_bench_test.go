@@ -374,6 +374,63 @@ func benchmarkAppenderPool(b *testing.B, appenderCount, guaranteed, maxPerID, to
 	assert.Equal(b, int64(b.N), indexed)
 }
 
+func BenchmarkAppenderAddContention(b *testing.B) {
+	const batchSize = 10
+	payload := []byte(`{"@timestamp":"2026-12-16T12:00:00.000Z","data_stream":{"type":"logs","dataset":"foo","namespace":"testing"},"message":"contention benchmark payload"}`)
+	body := staticBody(payload)
+
+	for _, mode := range []string{"Add", "AddBatch10"} {
+		b.Run(mode, func(b *testing.B) {
+			var indexed int64
+			client := newESClient(b, &indexed)
+			rdr := sdkmetric.NewManualReader()
+			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(rdr))
+			defer func() { _ = mp.Shutdown(context.Background()) }()
+
+			indexer, err := docappender.New(client, docappender.Config{
+				Scaling:            docappender.ScalingConfig{Disabled: true},
+				FlushBytes:         1 << 20,
+				FlushInterval:      time.Second,
+				MaxRequests:        16,
+				DocumentBufferSize: 1024,
+				CompressionLevel:   gzip.BestSpeed,
+				MeterProvider:      mp,
+				Logger:             zap.NewNop(),
+			})
+			require.NoError(b, err)
+
+			ctx := context.Background()
+			b.SetParallelism(64)
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				var items [batchSize]docappender.BulkIndexerItem
+				for i := range items {
+					items[i] = docappender.BulkIndexerItem{
+						Index: "logs-foo-testing",
+						Body:  body,
+					}
+				}
+				for pb.Next() {
+					if mode == "Add" {
+						for range batchSize {
+							if err := indexer.Add(ctx, "logs-foo-testing", body); err != nil {
+								b.Fatal(err)
+							}
+						}
+					} else {
+						if _, err := indexer.AddBatch(ctx, items[:]); err != nil {
+							b.Fatal(err)
+						}
+					}
+				}
+			})
+			b.StopTimer()
+			require.NoError(b, indexer.Close(context.Background()))
+		})
+	}
+}
+
 func newDocumentBody() *bytes.Reader {
 	return newJSONReader(map[string]any{
 		"@timestamp":            time.Now().Format(docappendertest.TimestampFormat),
