@@ -2003,3 +2003,87 @@ func TestBulkIndexerAddBufferItemCount(t *testing.T) {
 		assert.Zero(t, bi.Items())
 	})
 }
+
+type staticBody []byte
+
+func (b staticBody) WriteTo(w io.Writer) (int64, error) {
+	n, err := w.Write(b)
+	return int64(n), err
+}
+
+func TestBulkIndexerAddNoAlloc(t *testing.T) {
+	item := docappender.BulkIndexerItem{
+		Index:  "logs-generic.otel-default",
+		Action: docappender.ActionCreate,
+		Body:   staticBody(`{"@timestamp":"2026-12-15T11:54:00.123Z","message":"hello world"}`),
+	}
+	for _, tc := range []struct {
+		name  string
+		level int
+	}{
+		{name: "NoCompression", level: gzip.NoCompression},
+		{name: "BestSpeed", level: gzip.BestSpeed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bi, err := docappender.NewBulkIndexer(docappender.BulkIndexerConfig{
+				Client:           bulkReplies(t).Client,
+				CompressionLevel: tc.level,
+			})
+			require.NoError(t, err)
+
+			// Warm up the output buffer, fastjson writer, and gzip encoder state
+			// beyond the number of items added during AllocsPerRun.
+			for range 256 {
+				require.NoError(t, bi.Add(item))
+			}
+			bi.ResetBuf()
+
+			allocs := testing.AllocsPerRun(100, func() {
+				if err := bi.Add(item); err != nil {
+					t.Fatal(err)
+				}
+			})
+			assert.Zero(t, allocs)
+		})
+	}
+}
+
+func BenchmarkBulkIndexerAdd(b *testing.B) {
+	item := docappender.BulkIndexerItem{
+		Index:  "logs-generic.otel-default",
+		Action: docappender.ActionCreate,
+		Body:   staticBody(`{"@timestamp":"2026-12-15T11:54:00.123Z","log.level":"info","message":"request completed","service.name":"checkout"}`),
+	}
+	const batchItems = 1024
+	for _, tc := range []struct {
+		name  string
+		level int
+	}{
+		{name: "NoCompression", level: gzip.NoCompression},
+		{name: "BestSpeed", level: gzip.BestSpeed},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			bi, err := docappender.NewBulkIndexer(docappender.BulkIndexerConfig{
+				Client:           docappendertest.NewMockElasticsearchClient(b, func(http.ResponseWriter, *http.Request) {}),
+				CompressionLevel: tc.level,
+			})
+			require.NoError(b, err)
+
+			for range batchItems {
+				require.NoError(b, bi.Add(item))
+			}
+			bi.ResetBuf()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; b.Loop(); i++ {
+				if i > 0 && i%batchItems == 0 {
+					bi.ResetBuf()
+				}
+				if err := bi.Add(item); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
