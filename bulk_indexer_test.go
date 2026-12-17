@@ -18,6 +18,7 @@
 package docappender_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,6 +34,7 @@ import (
 
 	jsoniter "github.com/json-iterator/go"
 	"github.com/klauspost/compress/gzip"
+	"github.com/klauspost/compress/s2"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -75,12 +77,14 @@ func collectTelemetryHeaders(t *testing.T, r *http.Request, stats docappendertes
 func TestBulkIndexer(t *testing.T) {
 	for _, tc := range []struct {
 		Name             string
+		Compression      docappender.Compression
 		CompressionLevel int
 	}{
 		{Name: "no_compression", CompressionLevel: gzip.NoCompression},
 		{Name: "default_compression", CompressionLevel: gzip.DefaultCompression},
 		{Name: "most_compression", CompressionLevel: gzip.BestCompression},
 		{Name: "speed_compression", CompressionLevel: gzip.BestSpeed},
+		{Name: "snappy", Compression: docappender.CompressionSnappy},
 	} {
 		t.Run(tc.Name, func(t *testing.T) {
 			var (
@@ -108,6 +112,7 @@ func TestBulkIndexer(t *testing.T) {
 				Client:                client,
 				MaxDocumentRetries:    100_000, // infinite for testing purpose
 				RetryOnDocumentStatus: []int{http.StatusTooManyRequests},
+				Compression:           tc.Compression,
 				CompressionLevel:      tc.CompressionLevel,
 			})
 			require.NoError(t, err)
@@ -494,6 +499,21 @@ func TestBulkIndexerRetryDocument(t *testing.T) {
 				MaxDocumentRetries:      100,
 				RetryOnDocumentStatus:   []int{http.StatusTooManyRequests},
 				CompressionLevel:        gzip.BestCompression,
+				PopulateFailedDocsInput: true,
+			},
+		},
+		"snappy": {
+			cfg: docappender.BulkIndexerConfig{
+				MaxDocumentRetries:    100,
+				RetryOnDocumentStatus: []int{http.StatusTooManyRequests},
+				Compression:           docappender.CompressionSnappy,
+			},
+		},
+		"snappy,populateFailedDocsInput": {
+			cfg: docappender.BulkIndexerConfig{
+				MaxDocumentRetries:      100,
+				RetryOnDocumentStatus:   []int{http.StatusTooManyRequests},
+				Compression:             docappender.CompressionSnappy,
 				PopulateFailedDocsInput: true,
 			},
 		},
@@ -992,7 +1012,7 @@ func TestBulkIndexerRetryCountDroppedWithDocument(t *testing.T) {
 }
 
 func TestPopulateFailedDocsInput(t *testing.T) {
-	test := func(enabled bool, compressionLevel int) {
+	test := func(enabled bool, codec docappender.Compression, compressionLevel int) {
 		client := docappendertest.NewMockElasticsearchClient(t, func(w http.ResponseWriter, r *http.Request) {
 			_, result := docappendertest.DecodeBulkRequest(r)
 			for _, itemsMap := range result.Items {
@@ -1013,6 +1033,7 @@ func TestPopulateFailedDocsInput(t *testing.T) {
 		indexer, err := docappender.NewBulkIndexer(docappender.BulkIndexerConfig{
 			Client:                  client,
 			PopulateFailedDocsInput: enabled,
+			Compression:             codec,
 			CompressionLevel:        compressionLevel,
 		})
 		require.NoError(t, err)
@@ -1071,9 +1092,9 @@ func TestPopulateFailedDocsInput(t *testing.T) {
 	}
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("enabled=%v", enabled), func(t *testing.T) {
-			for _, compressionLevel := range []int{0, 1} {
-				t.Run(fmt.Sprintf("compression_level=%d", compressionLevel), func(t *testing.T) {
-					test(enabled, compressionLevel)
+			for _, compression := range compressionCases() {
+				t.Run(compression.name, func(t *testing.T) {
+					test(enabled, compression.codec, compression.level)
 				})
 			}
 		})
@@ -1433,6 +1454,51 @@ func TestBulkIndexerHTTPErrorBody(t *testing.T) {
 	}
 }
 
+type compressionCase struct {
+	name     string
+	codec    docappender.Compression
+	level    int
+	encoding string
+}
+
+func compressionCases() []compressionCase {
+	return []compressionCase{
+		{name: "none"},
+		{name: "gzip", level: gzip.BestSpeed, encoding: "gzip"},
+		{name: "snappy", codec: docappender.CompressionSnappy, encoding: "snappy"},
+	}
+}
+
+func (c compressionCase) apply(cfg *docappender.BulkIndexerConfig) {
+	cfg.Compression = c.codec
+	cfg.CompressionLevel = c.level
+}
+
+func readEncodedBody(t *testing.T, req *http.Request) string {
+	t.Helper()
+	payload, err := io.ReadAll(req.Body)
+	require.NoError(t, err)
+	var r io.Reader = bytes.NewReader(payload)
+	switch req.Header.Get("Content-Encoding") {
+	case "gzip":
+		gr, err := gzip.NewReader(r)
+		require.NoError(t, err)
+		defer gr.Close()
+		r = gr
+	case "snappy":
+		const magic = "\xff\x06\x00\x00sNaPpY"
+		require.GreaterOrEqual(t, len(payload), len(magic))
+		assert.Equal(t, magic, string(payload[:len(magic)]))
+		r = s2.NewReader(bytes.NewReader(payload), s2.ReaderMaxBlockSize(64<<10))
+	case "":
+	default:
+		t.Fatalf("unexpected Content-Encoding %q", req.Header.Get("Content-Encoding"))
+	}
+	decoded, err := io.ReadAll(r)
+	require.NoError(t, err)
+	return string(decoded)
+}
+
 type ndjsonBuffer struct {
 	*strings.Reader
 	items int
@@ -1454,12 +1520,16 @@ func TestBulkIndexerExtractionError(t *testing.T) {
 		{"missing end newline during retry", partial, retryThird, 3, 2},
 		{"missing end newline during input lookup", partial, `{"items":[{"create":{"status":429}},{"create":{"status":201}},{"create":{"status":400}}]}`, 3, 2},
 	} {
-		for _, compression := range []int{gzip.NoCompression, gzip.BestSpeed} {
-			t.Run(fmt.Sprintf("%s/compression=%d", tc.name, compression), func(t *testing.T) {
-				bi, err := docappender.NewBulkIndexer(docappender.BulkIndexerConfig{
-					Client: respondWith(http.StatusOK, strings.NewReader(tc.response)), CompressionLevel: compression,
-					MaxDocumentRetries: 1, PopulateFailedDocsInput: true, PopulateIndexStats: true,
-				})
+		for _, compression := range compressionCases() {
+			t.Run(tc.name+"/"+compression.name, func(t *testing.T) {
+				cfg := docappender.BulkIndexerConfig{
+					Client:                  respondWith(http.StatusOK, strings.NewReader(tc.response)),
+					MaxDocumentRetries:      1,
+					PopulateFailedDocsInput: true,
+					PopulateIndexStats:      true,
+				}
+				compression.apply(&cfg)
+				bi, err := docappender.NewBulkIndexer(cfg)
 				require.NoError(t, err)
 				require.NoError(t, bi.AddBuffer(ndjsonBuffer{strings.NewReader(tc.request), tc.items}))
 				stat, err := bi.Flush(t.Context())
@@ -1481,12 +1551,15 @@ func TestBulkIndexerExtractsLargeFailedDocuments(t *testing.T) {
 		docs = append(docs, action+fmt.Sprintf("{\"id\":%d,\"message\":%q}\n", i, strings.Repeat("x", size)))
 	}
 	const body = `{"items":[{"create":{"status":429}},{"create":{"status":201}},{"create":{"status":400}},{"create":{"status":201}},{"create":{"status":429}}]}`
-	for _, compression := range []int{gzip.NoCompression, gzip.BestSpeed} {
-		t.Run(fmt.Sprintf("compression=%d", compression), func(t *testing.T) {
-			bi, err := docappender.NewBulkIndexer(docappender.BulkIndexerConfig{
-				Client: respondWith(http.StatusOK, strings.NewReader(body)), CompressionLevel: compression,
-				MaxDocumentRetries: 1, PopulateFailedDocsInput: true,
-			})
+	for _, compression := range compressionCases() {
+		t.Run(compression.name, func(t *testing.T) {
+			cfg := docappender.BulkIndexerConfig{
+				Client:                  respondWith(http.StatusOK, strings.NewReader(body)),
+				MaxDocumentRetries:      1,
+				PopulateFailedDocsInput: true,
+			}
+			compression.apply(&cfg)
+			bi, err := docappender.NewBulkIndexer(cfg)
 			require.NoError(t, err)
 			require.NoError(t, bi.AddBuffer(ndjsonBuffer{strings.NewReader(strings.Join(docs, "")), len(docs)}))
 			stat, err := bi.Flush(t.Context())
@@ -1499,16 +1572,8 @@ func TestBulkIndexerExtractsLargeFailedDocuments(t *testing.T) {
 			require.Equal(t, 2, bi.Items())
 
 			bi.SetClient(performFunc(func(req *http.Request) (*http.Response, error) {
-				var body io.Reader = req.Body
-				if compression != gzip.NoCompression {
-					r, err := gzip.NewReader(body)
-					require.NoError(t, err)
-					defer r.Close()
-					body = r
-				}
-				payload, err := io.ReadAll(body)
-				require.NoError(t, err)
-				assert.Equal(t, docs[0]+docs[4], string(payload))
+				assert.Equal(t, compression.encoding, req.Header.Get("Content-Encoding"))
+				assert.Equal(t, docs[0]+docs[4], readEncodedBody(t, req))
 				const accepted = `{"items":[{"create":{"status":201}},{"create":{"status":201}}]}`
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(accepted))}, nil
 			}))
@@ -1531,14 +1596,14 @@ func addTaggedDoc(t *testing.T, bi *docappender.BulkIndexer, id string, tag int)
 func TestBulkIndexerTagsAcrossRetries(t *testing.T) {
 	const ok, bad, tooMany = http.StatusCreated, http.StatusBadRequest, http.StatusTooManyRequests
 
-	for _, compression := range []int{gzip.NoCompression, gzip.BestSpeed} {
-		t.Run(fmt.Sprintf("retries/compression=%d", compression), func(t *testing.T) {
+	for _, compression := range compressionCases() {
+		t.Run("retries/"+compression.name, func(t *testing.T) {
 			cfg := bulkReplies(t,
 				documentStatuses(t, []string{"a", "buf", "b", "c", "d"}, ok, tooMany, bad, tooMany, tooMany),
 				documentStatuses(t, []string{"buf", "c", "d", "e"}, ok, tooMany, bad, tooMany),
 				documentStatuses(t, []string{"c", "e"}, tooMany, ok),
 			)
-			cfg.CompressionLevel = compression
+			compression.apply(&cfg)
 			cfg.MaxDocumentRetries = 2
 			cfg.PopulateFailedDocsInput = true
 
@@ -1645,8 +1710,8 @@ func TestBulkIndexerPopulateFailedDocsOnRequestFailure(t *testing.T) {
 
 	t.Run("transport error with pending retries and AddBuffer", func(t *testing.T) {
 		for _, optIn := range []bool{false, true} {
-			for _, compression := range []int{gzip.NoCompression, gzip.BestSpeed} {
-				t.Run(fmt.Sprintf("opt_in=%t/compression=%d", optIn, compression), func(t *testing.T) {
+			for _, compression := range compressionCases() {
+				t.Run(fmt.Sprintf("opt_in=%t/%s", optIn, compression.name), func(t *testing.T) {
 					var calls atomic.Int32
 					transportErr := errors.New("connection reset")
 					client := performFunc(func(*http.Request) (*http.Response, error) {
@@ -1656,14 +1721,15 @@ func TestBulkIndexerPopulateFailedDocsOnRequestFailure(t *testing.T) {
 						}
 						return nil, transportErr
 					})
-					bi, err := docappender.NewBulkIndexer(docappender.BulkIndexerConfig{
+					cfg := docappender.BulkIndexerConfig{
 						Client:                             client,
-						CompressionLevel:                   compression,
 						MaxDocumentRetries:                 1,
 						PopulateFailedDocsInput:            true,
 						PopulateIndexStats:                 true,
 						PopulateFailedDocsOnRequestFailure: optIn,
-					})
+					}
+					compression.apply(&cfg)
+					bi, err := docappender.NewBulkIndexer(cfg)
 					require.NoError(t, err)
 
 					addTaggedDoc(t, bi, "a", 1)
@@ -1826,16 +1892,17 @@ func TestBulkIndexerPopulateFailedDocsOnRequestFailure(t *testing.T) {
 	t.Run("post-decode extraction error", func(t *testing.T) {
 		const deleteLine = `{"delete":{"_index":"idx","_id":"1"}}` + "\n"
 		const response = `{"items":[{"delete":{"status":200}},{"create":{"status":429}}]}`
-		for _, compression := range []int{gzip.NoCompression, gzip.BestSpeed} {
-			t.Run(fmt.Sprintf("compression=%d", compression), func(t *testing.T) {
-				bi, err := docappender.NewBulkIndexer(docappender.BulkIndexerConfig{
+		for _, compression := range compressionCases() {
+			t.Run(compression.name, func(t *testing.T) {
+				cfg := docappender.BulkIndexerConfig{
 					Client:                             respondWith(http.StatusOK, strings.NewReader(response)),
-					CompressionLevel:                   compression,
 					MaxDocumentRetries:                 1,
 					PopulateFailedDocsInput:            true,
 					PopulateIndexStats:                 true,
 					PopulateFailedDocsOnRequestFailure: true,
-				})
+				}
+				compression.apply(&cfg)
+				bi, err := docappender.NewBulkIndexer(cfg)
 				require.NoError(t, err)
 				require.NoError(t, bi.AddBuffer(ndjsonBuffer{strings.NewReader(deleteLine), 1}))
 				addTaggedDoc(t, bi, "b", 42)
@@ -1927,10 +1994,10 @@ func TestBulkIndexerTagsClearedOnResetAndPoolReuse(t *testing.T) {
 }
 
 func TestBulkIndexerPreSendFailureRetainsBuffer(t *testing.T) {
-	for _, compression := range []int{gzip.NoCompression, gzip.BestSpeed} {
-		t.Run(fmt.Sprintf("compression=%d", compression), func(t *testing.T) {
+	for _, compression := range compressionCases() {
+		t.Run(compression.name, func(t *testing.T) {
 			cfg := bulkReplies(t, documentStatuses(t, []string{"a", "b", "c"}, http.StatusBadRequest, http.StatusCreated, http.StatusBadRequest))
-			cfg.CompressionLevel = compression
+			compression.apply(&cfg)
 			cfg.PopulateFailedDocsOnRequestFailure = true
 
 			bi, err := docappender.NewBulkIndexer(cfg)
@@ -1944,7 +2011,7 @@ func TestBulkIndexerPreSendFailureRetainsBuffer(t *testing.T) {
 			assert.Equal(t, docappender.BulkIndexerResponseStat{}, stat)
 			assert.Equal(t, 2, bi.Items())
 
-			// Buffer remains writable (including gzip) and retained items flush next.
+			// Buffer remains writable (including compressed writers) and retained items flush next.
 			addTaggedDoc(t, bi, "c", 57)
 			stat = flushNoError(t, bi)
 			assert.EqualValues(t, 1, stat.Indexed)

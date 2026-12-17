@@ -93,15 +93,12 @@ func New(client elastictransport.Interface, cfg Config) (*Appender, error) {
 		return nil, errors.New("client is nil")
 	}
 
-	if cfg.CompressionLevel < -1 || cfg.CompressionLevel > 9 {
-		return nil, fmt.Errorf(
-			"expected CompressionLevel in range [-1,9], got %d",
-			cfg.CompressionLevel,
-		)
+	if err := cfg.Compression.validate(cfg.CompressionLevel); err != nil {
+		return nil, err
 	}
 
 	minFlushBytes := 16 * 1024 // 16kb
-	if cfg.CompressionLevel != 0 && cfg.FlushBytes < minFlushBytes {
+	if cfg.Compression.enabled(cfg.CompressionLevel) && cfg.FlushBytes < minFlushBytes {
 		return nil, fmt.Errorf(
 			"flush bytes config value (%d) is too small and will be ignored with compression enabled. Use at least %d",
 			cfg.FlushBytes, minFlushBytes,
