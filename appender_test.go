@@ -2774,3 +2774,9 @@ func TestAppenderAddBatchChunkPartialError(t *testing.T) {
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Equal(t, docBufferSize, added)
 }
+
+// addOne enqueues a single document with AddBatch.
+func addOne(a *docappender.Appender, ctx context.Context, index string, body io.WriterTo) error {
+	_, err := a.AddBatch(ctx, []docappender.BulkIndexerItem{{Index: index, Body: body}})
+	return err
+}

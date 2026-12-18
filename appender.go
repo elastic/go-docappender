@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"runtime"
@@ -258,6 +259,23 @@ func (a *Appender) putPooledBatch(pb *pooledBatch) {
 		pb.items = pb.items[:0]
 		a.batchPool.Put(pb)
 	}
+}
+
+// Add enqueues document for appending to index.
+//
+// The document body will be copied to a buffer using io.Copy, and document may
+// implement io.WriterTo to reduce overhead of copying.
+//
+// The document io.WriterTo will be accessed after Add returns, and must remain
+// accessible until its Read method returns EOF, or its WriterTo method returns.
+//
+// Deprecated: Use AddBatch, which enqueues many documents with a single queue
+// operation. Add is equivalent to AddBatch with a single item, and when called
+// concurrently for each document it suffers from contention on the Appender's
+// internal queue.
+func (a *Appender) Add(ctx context.Context, index string, document io.WriterTo) error {
+	_, err := a.AddBatch(ctx, []BulkIndexerItem{{Index: index, Body: document}})
+	return err
 }
 
 // AddBatch enqueues a batch of documents for appending to Elasticsearch.
