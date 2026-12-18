@@ -577,15 +577,25 @@ func (a *Appender) runActiveIndexer() {
 	flushTimer.Stop()
 	var firstDocTS time.Time
 	// dropped is the number of documents dropped because no bulk indexer could
-	// be obtained, and firstDropErr the first such error.
+	// be obtained. That only happens when the context of Close has expired, and
+	// the pending bulk requests are being cancelled. Account for them like the
+	// documents of a cancelled bulk request (see flush), with a single metric
+	// update and a single log, as there can be many documents queued.
 	var dropped int64
-	var firstDropErr error
 	defer func() {
-		if dropped > 0 {
-			a.config.Logger.Warn("dropped documents: failed to get bulk indexer from pool",
-				zap.Int64("count", dropped), zap.Error(firstDropErr),
-			)
+		if dropped == 0 {
+			return
 		}
+		a.metrics.docsActive.Add(context.Background(), -dropped, a.metricAddOpts...)
+		a.metrics.docsIndexed.Add(
+			context.Background(),
+			dropped,
+			metric.WithAttributes(attribute.String("status", "Timeout")),
+		)
+		a.config.Logger.Warn("dropped documents: no bulk indexer available when closing",
+			zap.Int64("count", dropped),
+			zap.NamedError("cause", context.Cause(a.errgroupContext)),
+		)
 	}()
 	flushActive := func() {
 		if active == nil {
@@ -625,13 +635,8 @@ func (a *Appender) runActiveIndexer() {
 			var err error
 			active, err = a.pool.Get(a.errgroupContext, a.id)
 			if err != nil {
-				// The item is dropped. Don't log every drop: there can be
-				// many documents queued. A summary is logged on return.
+				// The item is dropped, and accounted for on return.
 				dropped++
-				if firstDropErr == nil {
-					firstDropErr = err
-				}
-				a.metrics.docsActive.Add(context.Background(), -1, a.metricAddOpts...)
 				return false
 			}
 			// The BulkIndexer may have been used by another appender, we need

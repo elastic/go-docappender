@@ -2781,7 +2781,7 @@ func addOne(a *docappender.Appender, ctx context.Context, index string, body io.
 	return err
 }
 
-func TestAppenderDroppedDocumentsOnCloseLogOnce(t *testing.T) {
+func TestAppenderDroppedDocumentsOnClose(t *testing.T) {
 	srvctx, cancelSrv := context.WithCancel(context.Background())
 	defer cancelSrv()
 	client := docappendertest.NewMockElasticsearchClient(t, func(w http.ResponseWriter, r *http.Request) {
@@ -2792,6 +2792,10 @@ func TestAppenderDroppedDocumentsOnCloseLogOnce(t *testing.T) {
 	})
 
 	core, logs := observer.New(zapcore.WarnLevel)
+	rdr := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(rdr))
+	defer func() { _ = mp.Shutdown(context.Background()) }()
+
 	const maxRequests = 1
 	indexer, err := docappender.New(client, docappender.Config{
 		FlushBytes:         1,
@@ -2799,13 +2803,16 @@ func TestAppenderDroppedDocumentsOnCloseLogOnce(t *testing.T) {
 		DocumentBufferSize: 100,
 		Scaling:            docappender.ScalingConfig{Disabled: true},
 		Logger:             zap.New(core),
+		MeterProvider:      mp,
 	})
 	require.NoError(t, err)
 
 	// Occupy the single in-flight bulk request, plus the item that the active
 	// indexer pulled and is blocked on getting a bulk indexer for.
+	total := 0
 	for range maxRequests + 1 {
 		addMinimalDoc(t, indexer, "logs-foo-testing")
+		total++
 	}
 	// Queue many more documents, in several batches.
 	body := &countingStaticBody{payload: []byte(`{}`)}
@@ -2814,8 +2821,9 @@ func TestAppenderDroppedDocumentsOnCloseLogOnce(t *testing.T) {
 		items[i] = docappender.BulkIndexerItem{Index: "logs-foo-testing", Body: body}
 	}
 	for range 5 {
-		_, err := indexer.AddBatch(context.Background(), items)
+		n, err := indexer.AddBatch(context.Background(), items)
 		require.NoError(t, err)
+		total += n
 	}
 
 	// Close with an expired context: pending bulk requests are cancelled, and
@@ -2824,14 +2832,31 @@ func TestAppenderDroppedDocumentsOnCloseLogOnce(t *testing.T) {
 	cancel()
 	_ = indexer.Close(closeCtx)
 
-	// How many documents are dropped depends on whether the cancelled
-	// in-flight request returns its bulk indexer to the pool before the
-	// active indexer gives up, so it varies. But dropping documents must
-	// never result in more than one summary log, and no log per document.
-	entries := logs.FilterMessageSnippet("dropped documents").All()
-	assert.LessOrEqual(t, len(entries), 1)
-	for _, entry := range entries {
-		assert.Positive(t, entry.ContextMap()["count"])
+	// No document is left in the queue, whether it was in a cancelled bulk
+	// request or dropped as no bulk indexer was available. Documents of a
+	// cancelled bulk request, and dropped documents, are counted as timed out.
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, rdr.Collect(context.Background(), &rm))
+	var timedOut, queued int64
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			switch m.Name {
+			case "elasticsearch.events.processed":
+				for _, dp := range m.Data.(metricdata.Sum[int64]).DataPoints {
+					if status, _ := dp.Attributes.Value("status"); status.AsString() == "Timeout" {
+						timedOut += dp.Value
+					}
+				}
+			case "elasticsearch.events.queued":
+				for _, dp := range m.Data.(metricdata.Sum[int64]).DataPoints {
+					queued += dp.Value
+				}
+			}
+		}
 	}
-	assert.Empty(t, logs.FilterMessage("failed to get bulk indexer from pool").All())
+	assert.LessOrEqual(t, timedOut, int64(total))
+	assert.Zero(t, queued)
+
+	// Dropping documents must not log per document: at most one log.
+	assert.LessOrEqual(t, len(logs.FilterMessageSnippet("dropped documents").All()), 1)
 }
