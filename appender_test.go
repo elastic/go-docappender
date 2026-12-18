@@ -2780,3 +2780,58 @@ func addOne(a *docappender.Appender, ctx context.Context, index string, body io.
 	_, err := a.AddBatch(ctx, []docappender.BulkIndexerItem{{Index: index, Body: body}})
 	return err
 }
+
+func TestAppenderDroppedDocumentsOnCloseLogOnce(t *testing.T) {
+	srvctx, cancelSrv := context.WithCancel(context.Background())
+	defer cancelSrv()
+	client := docappendertest.NewMockElasticsearchClient(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-srvctx.Done():
+		case <-r.Context().Done():
+		}
+	})
+
+	core, logs := observer.New(zapcore.WarnLevel)
+	const maxRequests = 1
+	indexer, err := docappender.New(client, docappender.Config{
+		FlushBytes:         1,
+		MaxRequests:        maxRequests,
+		DocumentBufferSize: 100,
+		Scaling:            docappender.ScalingConfig{Disabled: true},
+		Logger:             zap.New(core),
+	})
+	require.NoError(t, err)
+
+	// Occupy the single in-flight bulk request, plus the item that the active
+	// indexer pulled and is blocked on getting a bulk indexer for.
+	for range maxRequests + 1 {
+		addMinimalDoc(t, indexer, "logs-foo-testing")
+	}
+	// Queue many more documents, in several batches.
+	body := &countingStaticBody{payload: []byte(`{}`)}
+	items := make([]docappender.BulkIndexerItem, 10)
+	for i := range items {
+		items[i] = docappender.BulkIndexerItem{Index: "logs-foo-testing", Body: body}
+	}
+	for range 5 {
+		_, err := indexer.AddBatch(context.Background(), items)
+		require.NoError(t, err)
+	}
+
+	// Close with an expired context: pending bulk requests are cancelled, and
+	// the queued documents cannot be indexed.
+	closeCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = indexer.Close(closeCtx)
+
+	// How many documents are dropped depends on whether the cancelled
+	// in-flight request returns its bulk indexer to the pool before the
+	// active indexer gives up, so it varies. But dropping documents must
+	// never result in more than one summary log, and no log per document.
+	entries := logs.FilterMessageSnippet("dropped documents").All()
+	assert.LessOrEqual(t, len(entries), 1)
+	for _, entry := range entries {
+		assert.Positive(t, entry.ContextMap()["count"])
+	}
+	assert.Empty(t, logs.FilterMessage("failed to get bulk indexer from pool").All())
+}

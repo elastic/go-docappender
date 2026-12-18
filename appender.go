@@ -576,6 +576,17 @@ func (a *Appender) runActiveIndexer() {
 	flushTimer := time.NewTimer(a.config.FlushInterval)
 	flushTimer.Stop()
 	var firstDocTS time.Time
+	// dropped is the number of documents dropped because no bulk indexer could
+	// be obtained, and firstDropErr the first such error.
+	var dropped int64
+	var firstDropErr error
+	defer func() {
+		if dropped > 0 {
+			a.config.Logger.Warn("dropped documents: failed to get bulk indexer from pool",
+				zap.Int64("count", dropped), zap.Error(firstDropErr),
+			)
+		}
+	}()
 	flushActive := func() {
 		if active == nil {
 			return
@@ -600,6 +611,9 @@ func (a *Appender) runActiveIndexer() {
 			time.Since(firstDocTS).Seconds(), a.metricRecordOpts...,
 		)
 	}
+	// handleBulkItem adds item to the active bulk indexer, getting one from the
+	// pool if there is none. It returns false if the item was dropped, because
+	// no bulk indexer could be obtained.
 	handleBulkItem := func(item BulkIndexerItem) bool {
 		if active == nil {
 			// NOTE(marclop) Record the TS when the first document is cached.
@@ -611,7 +625,13 @@ func (a *Appender) runActiveIndexer() {
 			var err error
 			active, err = a.pool.Get(a.errgroupContext, a.id)
 			if err != nil {
-				a.config.Logger.Warn("failed to get bulk indexer from pool", zap.Error(err))
+				// The item is dropped. Don't log every drop: there can be
+				// many documents queued. A summary is logged on return.
+				dropped++
+				if firstDropErr == nil {
+					firstDropErr = err
+				}
+				a.metrics.docsActive.Add(context.Background(), -1, a.metricAddOpts...)
 				return false
 			}
 			// The BulkIndexer may have been used by another appender, we need
@@ -636,17 +656,9 @@ func (a *Appender) runActiveIndexer() {
 		a.queuedDocs.Add(-n)
 		a.docSem.Release(n)
 		flushedAny := false
-		for i, item := range pb.items {
+		for _, item := range pb.items {
 			if !handleBulkItem(item) {
-				// Failed to get a bulk indexer, which only happens when
-				// the Appender is being closed. The remaining items of
-				// this batch cannot be indexed either.
-				dropped := int64(len(pb.items) - i)
-				a.metrics.docsActive.Add(context.Background(), -dropped, a.metricAddOpts...)
-				a.config.Logger.Warn("dropped documents: no bulk indexer available",
-					zap.Int64("count", dropped),
-				)
-				break
+				continue
 			}
 			if !draining && active.Len() >= a.config.FlushBytes {
 				fullFlush++
