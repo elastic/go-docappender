@@ -21,6 +21,9 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"runtime"
+	"runtime/debug"
+	"strings"
 	"testing"
 
 	"github.com/klauspost/compress/gzip"
@@ -127,5 +130,78 @@ func TestPooledGzipWriterReusableAfterWriteError(t *testing.T) {
 		require.NoError(t, fresh.Close())
 		assert.Equal(t, want.Bytes(), got.Bytes(), "level %d", level)
 		putGzipWriter(level, zw)
+	}
+}
+
+// TestPooledGzipWriterCrossTenantNoLeak verifies that reusing the exact same
+// *gzip.Writer across two tenants produces byte-for-byte identical compressed
+// output to a fresh writer, even when tenant B shares substrings with tenant A
+// and even when tenant A never closed its writer before release.
+func TestPooledGzipWriterCrossTenantNoLeak(t *testing.T) {
+	const shared = "shared-log-prefix-service-checkout-prod-us-east-1 "
+	const secretA = "TENANT_A_SECRET_TOKEN_9f86d081884c7d659a2feaa0c55ad015"
+	// Exceed the 32 KiB deflate window so both history and hash tables are populated.
+	tenantA := []byte(strings.Repeat(shared+secretA+"\n", 1024))
+	tenantB := []byte(strings.Repeat(shared+"tenant-b-public-event-payload\n", 128))
+
+	// Pin the goroutine and pause GC so sync.Pool returns the exact writer.
+	// Under -race, sync.Pool intentionally drops 25% of Put calls, so retry
+	// until the pool hands back the same *gzip.Writer pointer.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	prevGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(prevGC)
+
+	for level := gzipMinLevel; level <= gzipMaxLevel; level++ {
+		for _, closeBeforeRelease := range []bool{true, false} {
+			var bufA, bufB, wantB bytes.Buffer
+			var zwA, zwB *gzip.Writer
+			var lenA int
+			for range 64 {
+				bufA.Reset()
+				var err error
+				zwA, err = getGzipWriter(level, &bufA)
+				require.NoError(t, err)
+				_, err = zwA.Write(tenantA)
+				require.NoError(t, err)
+				if closeBeforeRelease {
+					require.NoError(t, zwA.Close())
+				}
+				lenA = bufA.Len()
+				putGzipWriter(level, zwA)
+
+				zwB, err = getGzipWriter(level, &bufB)
+				require.NoError(t, err)
+				if zwB == zwA {
+					break
+				}
+			}
+			require.Same(t, zwA, zwB, "level %d closed=%v: expected pool to return same writer", level, closeBeforeRelease)
+
+			_, err := zwB.Write(tenantB)
+			require.NoError(t, err)
+			require.NoError(t, zwB.Close())
+			putGzipWriter(level, zwB)
+
+			// Tenant A's buffer must not be modified after release.
+			assert.Equal(t, lenA, bufA.Len(), "level %d closed=%v", level, closeBeforeRelease)
+
+			// Tenant B's raw compressed stream must match a brand-new writer byte for byte,
+			// proving no dictionary, hash-table, header, or CRC state leaked from tenant A.
+			fresh, err := gzip.NewWriterLevel(&wantB, level)
+			require.NoError(t, err)
+			_, err = fresh.Write(tenantB)
+			require.NoError(t, err)
+			require.NoError(t, fresh.Close())
+			assert.Equal(t, wantB.Bytes(), bufB.Bytes(), "level %d closed=%v", level, closeBeforeRelease)
+
+			zr, err := gzip.NewReader(&bufB)
+			require.NoError(t, err)
+			plainB, err := io.ReadAll(zr)
+			require.NoError(t, err)
+			require.NoError(t, zr.Close())
+			assert.Equal(t, tenantB, plainB, "level %d closed=%v", level, closeBeforeRelease)
+			assert.NotContains(t, string(plainB), secretA, "level %d closed=%v", level, closeBeforeRelease)
+		}
 	}
 }
