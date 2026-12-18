@@ -196,6 +196,11 @@ func (a *Appender) Close(ctx context.Context) error {
 	return nil
 }
 
+// maxBulkItemsPerReceive is the maximum number of already-queued items an
+// active indexer takes from bulkItems with non-blocking receives after each
+// blocking receive, before it goes back to waiting on all of its channels.
+const maxBulkItemsPerReceive = 128
+
 // Add enqueues document for appending to index.
 //
 // The document body will be copied to a buffer using io.Copy, and document may
@@ -503,6 +508,7 @@ func (a *Appender) runActiveIndexer() {
 		}
 		return true
 	}
+loop:
 	for !closed {
 		select {
 		case <-flushTimer.C:
@@ -535,16 +541,35 @@ func (a *Appender) runActiveIndexer() {
 				timedFlush++
 				fullFlush = 0
 			case item := <-a.bulkItems:
-				if handleBulkItem(item) {
-					if active.Len() < a.config.FlushBytes {
-						continue
+				// After the blocking receive, drain further items that are
+				// already queued with cheap single-channel non-blocking
+				// receives, up to maxBulkItemsPerReceive. This avoids a
+				// multi-channel select (which locks a.closed and the flush
+				// timer's channel as well as bulkItems) for every document,
+				// and lets a consumer make progress while producers contend
+				// on the bulkItems lock.
+			drain:
+				for n := 0; ; n++ {
+					if !handleBulkItem(item) {
+						break drain
 					}
-					fullFlush++
-					timedFlush = 0
-					// The active indexer is at or exceeds the configured FlushBytes
-					// threshold, so flush it.
-					if !flushTimer.Stop() {
-						<-flushTimer.C
+					if active.Len() >= a.config.FlushBytes {
+						fullFlush++
+						timedFlush = 0
+						// The active indexer is at or exceeds the configured
+						// FlushBytes threshold, so flush it.
+						if !flushTimer.Stop() {
+							<-flushTimer.C
+						}
+						break drain
+					}
+					if n >= maxBulkItemsPerReceive {
+						continue loop
+					}
+					select {
+					case item = <-a.bulkItems:
+					default:
+						continue loop
 					}
 				}
 			}
