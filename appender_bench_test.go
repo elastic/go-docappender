@@ -169,7 +169,7 @@ func BenchmarkAppenderError(b *testing.B) {
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
 			documentBodyCopy := *documentBody
-			if err := indexer.Add(ctx, "logs-foo-testing", &documentBodyCopy); err != nil {
+			if err := addOne(indexer, ctx, "logs-foo-testing", &documentBodyCopy); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -202,7 +202,7 @@ func benchmarkAppender(b *testing.B, cfg docappender.Config) {
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
 			documentBodyCopy := *documentBody
-			if err := indexer.Add(ctx, "logs-foo-testing", &documentBodyCopy); err != nil {
+			if err := addOne(indexer, ctx, "logs-foo-testing", &documentBodyCopy); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -337,7 +337,7 @@ func benchmarkAppenderPool(b *testing.B, appenderCount, guaranteed, maxPerID, to
 		appenderIndex := rand.IntN(appenderCount) % appenderCount // Randomly select an appender to simulate multiple clients
 		for pb.Next() {
 			docCopy := *documentBody
-			if err := appenders[appenderIndex].Add(ctx, "logs-foo-testing", &docCopy); err != nil {
+			if err := addOne(appenders[appenderIndex], ctx, "logs-foo-testing", &docCopy); err != nil {
 				b.Fatal(err)
 			}
 			// Rotate through appenders to simulate multiple clients
@@ -358,8 +358,8 @@ func benchmarkAppenderPool(b *testing.B, appenderCount, guaranteed, maxPerID, to
 
 // BenchmarkAppenderHighConcurrency approximates how apm-server uses the
 // Appender under high intake load: many request-handling goroutines, each with
-// its own request-scoped context, add a small batch of events (one Add call per
-// event) and then move on to the next "request". Active indexer autoscaling is
+// its own request-scoped context, add a small batch of events (one AddBatch call) and
+// then move on to the next "request". Active indexer autoscaling is
 // enabled and scales up quickly, so that after warm-up the number of active
 // indexers is not the bottleneck and the shared bulkItems channel is.
 //
@@ -407,24 +407,38 @@ func BenchmarkAppenderHighConcurrency(b *testing.B) {
 			b.ResetTimer()
 			b.RunParallel(func(pb *testing.PB) {
 				n := rand.IntN(len(bodies))
+				items := make([]docappender.BulkIndexerItem, 0, eventsPerRequest)
 				for {
 					// Each "request" has its own cancellable context, like
-					// an incoming HTTP request would.
+					// an incoming HTTP request would. The bodies are read
+					// asynchronously after AddBatch returns, so each request
+					// needs its own readers.
 					ctx, cancel := context.WithCancel(context.Background())
+					readers := make([]bytes.Reader, eventsPerRequest)
+					items = items[:0]
 					for range eventsPerRequest {
 						if !pb.Next() {
-							cancel()
-							return
+							break
 						}
-						documentBodyCopy := *bodies[n%len(bodies)]
+						r := &readers[len(items)]
+						*r = *bodies[n%len(bodies)]
 						n++
-						if err := indexer.Add(ctx, "logs-foo-testing", &documentBodyCopy); err != nil {
+						items = append(items, docappender.BulkIndexerItem{
+							Index: "logs-foo-testing",
+							Body:  r,
+						})
+					}
+					if len(items) > 0 {
+						if _, err := indexer.AddBatch(ctx, items); err != nil {
 							cancel()
 							b.Error(err)
 							return
 						}
 					}
 					cancel()
+					if len(items) < eventsPerRequest {
+						return
+					}
 				}
 			})
 			b.StopTimer()
