@@ -72,7 +72,7 @@ type BulkIndexer struct {
 	bytesUncompFlushed int
 	jsonw              fastjson.Writer
 	writer             *countWriter
-	gzipw              *gzip.Writer
+	gzipw              *pooledGzipWriter
 	buf                bytes.Buffer
 	// retryCounts holds the retry count of each retried document in the
 	// buffer, by position. Flush writes the retried documents first, so they
@@ -368,7 +368,7 @@ func newBulkIndexer(cfg BulkIndexerConfig) *BulkIndexer {
 	}
 	var writer io.Writer
 	if cfg.CompressionLevel != gzip.NoCompression {
-		b.gzipw, _ = gzip.NewWriterLevel(&b.buf, cfg.CompressionLevel)
+		b.gzipw = &pooledGzipWriter{level: cfg.CompressionLevel, buf: &b.buf}
 		writer = b.gzipw
 	} else {
 		writer = &b.buf
@@ -404,7 +404,8 @@ func (b *BulkIndexer) resetBuf() {
 	b.writer.bytesWritten = 0
 	b.buf.Reset()
 	if b.gzipw != nil {
-		b.gzipw.Reset(&b.buf)
+		// Return the writer to the pool; the next write checks one out.
+		b.gzipw.release()
 	}
 }
 
@@ -637,8 +638,8 @@ func (b *BulkIndexer) Flush(ctx context.Context) (BulkIndexerResponseStat, error
 	// request, before resetBuf drops them.
 	sentRetryCounts := b.retryCounts
 
-	// Reset the buffer and gzip writer so they can be reused in case
-	// document level retries are needed.
+	// Reset the buffer and release the gzip writer so they can be reused in
+	// case document level retries are needed.
 	b.resetBuf()
 
 	b.bytesFlushed = bytesFlushed
