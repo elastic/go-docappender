@@ -61,8 +61,7 @@ var (
 // server to make progress encoding while Elasticsearch is busy servicing flushed bulk requests.
 type Appender struct {
 	// Used internally to calculate indexFailureRate for scaling reasons only.
-	docsAdded       atomic.Int64
-	tooManyRequests atomic.Int64
+	failureRate failureRateWindow
 
 	scalingInfo atomic.Value
 
@@ -77,6 +76,7 @@ type Appender struct {
 	metrics               metrics
 	mu                    sync.Mutex
 	closed                chan struct{}
+	now                   func() time.Time
 
 	// tracer is an OTel tracer, and should not be confused with `a.config.Tracer`
 	// which is an Elastic APM Tracer.
@@ -122,6 +122,7 @@ func New(client elastictransport.Interface, cfg Config) (*Appender, error) {
 		closed:    make(chan struct{}),
 		bulkItems: make(chan BulkIndexerItem, cfg.DocumentBufferSize),
 		metrics:   ms,
+		now:       time.Now,
 	}
 	indexer.metricAttributeSet = metric.WithAttributeSet(indexer.config.MetricAttributes)
 	// Use the Appender's pointer as the unique ID for the BulkIndexerPool.
@@ -223,7 +224,6 @@ func (a *Appender) Add(ctx context.Context, index string, document io.WriterTo) 
 	case a.bulkItems <- item:
 	}
 
-	a.docsAdded.Add(1)
 	a.metrics.docsAdded.Add(context.Background(), 1, a.metricAttributeSet)
 	a.metrics.docsActive.Add(context.Background(), 1, a.metricAttributeSet)
 
@@ -300,11 +300,12 @@ func (a *Appender) flush(ctx context.Context, bulkIndexer *BulkIndexer) error {
 
 		// Bulk indexing may fail with different status codes.
 		var errFailed ErrorFlushFailed
+		var tooMany int64
 		if errors.As(err, &errFailed) {
 			var status string
 			switch {
 			case errFailed.tooMany:
-				a.tooManyRequests.Add(a.tooManyRequests.Load())
+				tooMany = int64(n)
 				status = "TooMany"
 			case errFailed.clientError:
 				status = "FailedClient"
@@ -323,6 +324,7 @@ func (a *Appender) flush(ctx context.Context, bulkIndexer *BulkIndexer) error {
 				)
 			}
 		}
+		a.failureRate.record(a.now(), int64(n), tooMany)
 		return err
 	}
 	var docsFailed, docsIndexed,
@@ -381,8 +383,8 @@ func (a *Appender) flush(ctx context.Context, bulkIndexer *BulkIndexer) error {
 			metric.WithAttributes(attribute.String("status", "Success")),
 		)
 	}
+	a.failureRate.record(a.now(), totalFlushed, tooManyRequests)
 	if tooManyRequests > 0 {
-		a.tooManyRequests.Add(tooManyRequests)
 		a.metrics.docsIndexed.Add(
 			context.Background(),
 			tooManyRequests,
@@ -566,7 +568,7 @@ func (a *Appender) runActiveIndexer() {
 		if a.config.Scaling.Disabled {
 			continue
 		}
-		now := time.Now()
+		now := a.now()
 		info := a.scalingInformation()
 		if a.maybeScaleDown(now, info, &timedFlush) {
 			a.metrics.activeDestroyed.Add(context.Background(), 1, a.metricAttributeSet)
@@ -626,7 +628,7 @@ func (a *Appender) maybeScaleDown(now time.Time, info scalingInfo, timedFlush *u
 	}
 	// If more than 1% of the requests result in 429, scale down the current
 	// active indexer.
-	if a.indexFailureRate() >= 0.01 {
+	if a.indexFailureRate(now) >= 0.01 {
 		if newInfo := info.ScaleDown(now); a.scalingInfo.CompareAndSwap(info, newInfo) {
 			a.config.Logger.Info(
 				"elasticsearch 429 response rate exceeded 1%, scaling down",
@@ -669,7 +671,7 @@ func (a *Appender) maybeScaleUp(now time.Time, info scalingInfo, fullFlush *uint
 	// it avoids unnecessary precociousness to scale up.
 	*fullFlush = 0
 	// If more than 1% of the requests result in 429, do not scale up.
-	if a.indexFailureRate() >= 0.01 {
+	if a.indexFailureRate(now) >= 0.01 {
 		return false
 	}
 	if info.withinCoolDown(a.config.Scaling.ScaleUp.CoolDown, now) {
@@ -692,9 +694,10 @@ func (a *Appender) scalingInformation() scalingInfo {
 	return a.scalingInfo.Load().(scalingInfo)
 }
 
-// indexFailureRate returns the decimal percentage of 429 / total docs.
-func (a *Appender) indexFailureRate() float64 {
-	return float64(a.tooManyRequests.Load()) / float64(a.docsAdded.Load())
+// indexFailureRate returns the decimal percentage of 429 / total docs
+// over the recent sliding window.
+func (a *Appender) indexFailureRate(now time.Time) float64 {
+	return a.failureRate.rate(now)
 }
 
 // otelTracingEnabled checks whether we should be doing tracing
