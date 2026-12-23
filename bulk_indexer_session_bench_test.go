@@ -68,7 +68,7 @@ func BenchmarkBulkIndexerSession(b *testing.B) {
 					tb.Fatal(err)
 				}
 			}
-			if _, err = bi.Flush(b.Context()); err != nil {
+			if _, err = bi.Flush(tb.Context()); err != nil {
 				tb.Fatal(err)
 			}
 		}
