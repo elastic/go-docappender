@@ -2233,6 +2233,69 @@ func TestAppenderScaling(t *testing.T) {
 			}
 		})
 	})
+	t.Run("DownscaleHTTP429Rate", func(t *testing.T) {
+		rdr := sdkmetric.NewManualReader(sdkmetric.WithTemporalitySelector(
+			func(ik sdkmetric.InstrumentKind) metricdata.Temporality {
+				return metricdata.CumulativeTemporality
+			},
+		))
+
+		setGOMAXPROCS(t, 12)
+		var tooMany atomic.Bool
+		client := docappendertest.NewMockElasticsearchClient(t, func(w http.ResponseWriter, r *http.Request) {
+			_, result := docappendertest.DecodeBulkRequest(r)
+			if tooMany.Load() {
+				w.WriteHeader(http.StatusTooManyRequests)
+				w.Write([]byte(`{"error":{"type":"es_rejected_execution_exception","reason":"rejected"}}`))
+				return
+			}
+			json.NewEncoder(w).Encode(result)
+		})
+		indexer, err := docappender.New(client, docappender.Config{
+			FlushInterval: time.Millisecond,
+			FlushBytes:    1,
+			Scaling: docappender.ScalingConfig{
+				ScaleUp: docappender.ScaleActionConfig{
+					Threshold: 5, CoolDown: 1,
+				},
+				ScaleDown: docappender.ScaleActionConfig{
+					Threshold: 100, CoolDown: 100 * time.Millisecond,
+				},
+				IdleInterval: 100 * time.Millisecond,
+			},
+			MeterProvider: sdkmetric.NewMeterProvider(sdkmetric.WithReader(rdr)),
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { indexer.Close(context.Background()) })
+
+		docs := int64(20)
+		sendDocuments(t, indexer, int(docs))
+		waitForScaleUp(t, indexer, 3)
+		waitForBulkRequests(t, indexer, rdr, docs)
+
+		// Return HTTP 429 on whole _bulk requests starting from zero prior 429s
+		// and verify active indexers scale down to 1.
+		tooMany.Store(true)
+		docs += 5
+		sendDocuments(t, indexer, 5)
+		waitForScaleDown(t, indexer, rdr, 1)
+		waitForBulkRequests(t, indexer, rdr, docs)
+
+		// Send 5 more HTTP 429 requests while tooManyRequests is non-zero;
+		// the count must increase linearly by document count (to 10), not double
+		// exponentially (which would inflate it to 160 and prevent recovery below).
+		docs += 5
+		sendDocuments(t, indexer, 5)
+		waitForBulkRequests(t, indexer, rdr, docs)
+
+		// With 10 failed docs out of 1130 total (< 1%), scaling back up should succeed.
+		tooMany.Store(false)
+		docs += 1100
+		sendDocuments(t, indexer, 1100)
+		waitForScaleUp(t, indexer, 3)
+		waitForBulkRequests(t, indexer, rdr, docs)
+		assert.Equal(t, int64(3), indexer.IndexersActive())
+	})
 }
 
 func setGOMAXPROCS(t *testing.T, new int) {

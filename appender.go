@@ -314,7 +314,7 @@ func (a *Appender) flush(ctx context.Context, bulkIndexer *BulkIndexer) error {
 			var status string
 			switch {
 			case errFailed.tooMany:
-				a.tooManyRequests.Add(a.tooManyRequests.Load())
+				a.tooManyRequests.Add(int64(n))
 				status = "TooMany"
 			case errFailed.clientError:
 				status = "FailedClient"
