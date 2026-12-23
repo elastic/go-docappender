@@ -23,8 +23,10 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -352,6 +354,116 @@ func benchmarkAppenderPool(b *testing.B, appenderCount, guaranteed, maxPerID, to
 
 	// Verify all documents were indexed
 	assert.Equal(b, int64(b.N), indexed)
+}
+
+// BenchmarkAppenderHighConcurrency approximates how apm-server uses the
+// Appender under high intake load: many request-handling goroutines, each with
+// its own request-scoped context, add a small batch of events (one Add call per
+// event) and then move on to the next "request". Active indexer autoscaling is
+// enabled and scales up quickly, so that after warm-up the number of active
+// indexers is not the bottleneck and the shared bulkItems channel is.
+//
+// The number of producer goroutines is varied, to show how throughput degrades
+// when many goroutines contend on the Appender's internal queue. The
+// events/sec metric is the figure to compare. To see where time goes, run with
+// -mutexprofile / -blockprofile / -cpuprofile.
+func BenchmarkAppenderHighConcurrency(b *testing.B) {
+	const eventsPerRequest = 20
+	for _, producers := range []int{16, 256, 1024} {
+		b.Run(fmt.Sprintf("Producers%d", producers), func(b *testing.B) {
+			var indexed int64
+			client := newESClient(b, &indexed)
+			// Use a real meter provider, as apm-server does, so that the
+			// cost of per-document metric updates is represented.
+			rdr := sdkmetric.NewManualReader()
+			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(rdr))
+			defer func() { _ = mp.Shutdown(context.Background()) }()
+			indexer, err := docappender.New(client, docappender.Config{
+				MeterProvider:      mp,
+				CompressionLevel:   gzip.BestSpeed,
+				FlushInterval:      time.Second,
+				FlushBytes:         1 << 20,
+				DocumentBufferSize: 26214,
+				MaxRequests:        64,
+				Scaling: docappender.ScalingConfig{
+					ScaleUp: docappender.ScaleActionConfig{
+						Threshold: 1, // Scale immediately
+						CoolDown:  1,
+					},
+				},
+			})
+			require.NoError(b, err)
+			defer indexer.Close(context.Background())
+
+			// Use a pool of distinct, realistically compressible documents.
+			// Identical documents compress so well that a flush would hold
+			// ~1M documents, which prevents autoscaling from kicking in.
+			bodies := newDistinctDocumentBodies(4096)
+			b.SetBytes(int64(bodies[0].Len()))
+
+			// RunParallel starts SetParallelism*GOMAXPROCS goroutines.
+			b.SetParallelism((producers + runtime.GOMAXPROCS(0) - 1) / runtime.GOMAXPROCS(0))
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				n := rand.IntN(len(bodies))
+				for {
+					// Each "request" has its own cancellable context, like
+					// an incoming HTTP request would.
+					ctx, cancel := context.WithCancel(context.Background())
+					for range eventsPerRequest {
+						if !pb.Next() {
+							cancel()
+							return
+						}
+						documentBodyCopy := *bodies[n%len(bodies)]
+						n++
+						if err := indexer.Add(ctx, "logs-foo-testing", &documentBodyCopy); err != nil {
+							cancel()
+							b.Error(err)
+							return
+						}
+					}
+					cancel()
+				}
+			})
+			b.StopTimer()
+			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "events/sec")
+			b.ReportMetric(float64(indexer.IndexersActive()), "active_indexers")
+			// Closing the indexer flushes enqueued events.
+			require.NoError(b, indexer.Close(context.Background()))
+			assert.Equal(b, int64(b.N), indexed)
+		})
+	}
+}
+
+// newDistinctDocumentBodies returns n documents of a few hundred bytes each,
+// with random identifiers and messages.
+func newDistinctDocumentBodies(n int) []*bytes.Reader {
+	rng := rand.New(rand.NewPCG(1, 2))
+	hex := func(n int) string {
+		const digits = "0123456789abcdef"
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = digits[rng.IntN(len(digits))]
+		}
+		return string(b)
+	}
+	bodies := make([]*bytes.Reader, n)
+	for i := range bodies {
+		bodies[i] = newJSONReader(map[string]any{
+			"@timestamp":            time.Now().Format(docappendertest.TimestampFormat),
+			"data_stream.type":      "logs",
+			"data_stream.dataset":   "foo",
+			"data_stream.namespace": "testing",
+			"trace.id":              hex(32),
+			"transaction.id":        hex(16),
+			"span.id":               hex(16),
+			"http.url":              "https://example.com/api/" + hex(12),
+			"message":               hex(200),
+		})
+	}
+	return bodies
 }
 
 func newDocumentBody() *bytes.Reader {
