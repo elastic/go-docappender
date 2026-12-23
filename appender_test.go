@@ -2335,3 +2335,120 @@ func testTracedAppend(t *testing.T, responseCode int, status sdktrace.Status) {
 	expectedSpanID := gotSpan.SpanContext.SpanID().String()
 	assert.Equal(t, expectedSpanID, log.ContextMap()["spanId"])
 }
+
+type countingStaticBody struct {
+	payload []byte
+	written atomic.Int64
+}
+
+func (b *countingStaticBody) WriteTo(w io.Writer) (int64, error) {
+	n, err := w.Write(b.payload)
+	b.written.Add(1)
+	return int64(n), err
+}
+
+func TestAppenderAddNoAlloc(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		attrs attribute.Set
+	}{
+		{name: "EmptyAttrs"},
+		{name: "WithAttrs", attrs: attribute.NewSet(attribute.String("service", "test"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flushed := make(chan struct{}, 8)
+			client := docappendertest.NewMockElasticsearchClient(t, func(w http.ResponseWriter, r *http.Request) {
+				_, result := docappendertest.DecodeBulkRequest(r)
+				_ = json.NewEncoder(w).Encode(result)
+				select {
+				case flushed <- struct{}{}:
+				default:
+				}
+			})
+
+			rdr := sdkmetric.NewManualReader()
+			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(rdr))
+			defer func() { _ = mp.Shutdown(context.Background()) }()
+
+			const maxRequests = 1
+			indexer, err := docappender.New(client, docappender.Config{
+				CompressionLevel:   gzip.NoCompression,
+				FlushBytes:         64 * 1024,
+				FlushInterval:      time.Hour,
+				MaxRequests:        maxRequests,
+				DocumentBufferSize: 1024,
+				Scaling:            docappender.ScalingConfig{Disabled: true},
+				MeterProvider:      mp,
+				MetricAttributes:   tc.attrs,
+			})
+			require.NoError(t, err)
+			defer func() { _ = indexer.Close(context.Background()) }()
+
+			body := &countingStaticBody{
+				payload: []byte(`{"@timestamp":"2026-12-15T11:54:00.123Z","message":"hello world"}`),
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			// Fill until one batch flushes so the pooled BulkIndexer buffer and
+			// OTel metric maps are warmed up before measuring allocations.
+			var warmupDocs int64
+			for {
+				select {
+				case <-flushed:
+					goto warmupFlushed
+				default:
+				}
+				require.NoError(t, indexer.Add(ctx, "logs-generic.otel-default", body))
+				warmupDocs++
+				require.Less(t, warmupDocs, int64(2000), "expected warmup flush")
+			}
+		warmupFlushed:
+			// Drain any tail items into the re-acquired warmed-up BulkIndexer,
+			// plus one extra item in case the flush occurred cleanly at the boundary.
+			require.NoError(t, indexer.Add(ctx, "logs-generic.otel-default", body))
+			warmupDocs++
+			require.Eventually(t, func() bool {
+				return body.written.Load() >= warmupDocs
+			}, 5*time.Second, time.Millisecond)
+
+			// Add 50 small documents (~6 KB total, well below FlushBytes=64 KB)
+			// so no flush or buffer growth occurs during measurement.
+			allocs := testing.AllocsPerRun(50, func() {
+				if err := indexer.Add(ctx, "logs-generic.otel-default", body); err != nil {
+					t.Fatal(err)
+				}
+			})
+			assert.Zero(t, allocs)
+
+			// Verify metrics were still recorded accurately with configured attributes.
+			expectedAttrs := tc.attrs
+			if expectedAttrs.Len() == 0 {
+				expectedAttrs = *attribute.EmptySet()
+			}
+			var rm metricdata.ResourceMetrics
+			require.NoError(t, rdr.Collect(context.Background(), &rm))
+			var sawCount, sawQueued bool
+			for _, sm := range rm.ScopeMetrics {
+				for _, m := range sm.Metrics {
+					switch m.Name {
+					case "elasticsearch.events.count":
+						sum := m.Data.(metricdata.Sum[int64])
+						require.Len(t, sum.DataPoints, 1)
+						assert.True(t, expectedAttrs.Equals(&sum.DataPoints[0].Attributes))
+						assert.GreaterOrEqual(t, sum.DataPoints[0].Value, warmupDocs+50)
+						sawCount = true
+					case "elasticsearch.events.queued":
+						sum := m.Data.(metricdata.Sum[int64])
+						require.Len(t, sum.DataPoints, 1)
+						assert.True(t, expectedAttrs.Equals(&sum.DataPoints[0].Attributes))
+						assert.Positive(t, sum.DataPoints[0].Value)
+						sawQueued = true
+					}
+				}
+			}
+			assert.True(t, sawCount)
+			assert.True(t, sawQueued)
+		})
+	}
+}

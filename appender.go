@@ -83,6 +83,12 @@ type Appender struct {
 	tracer trace.Tracer
 
 	metricAttributeSet metric.MeasurementOption
+	// Pre-allocated read-only option slices avoid per-call variadic slice
+	// heap allocations on hot-path OTel metric updates (e.g. Appender.Add).
+	// They remain nil when MetricAttributes is empty so NewAddConfig skips
+	// option iteration altogether.
+	metricAddOpts    []metric.AddOption
+	metricRecordOpts []metric.RecordOption
 }
 
 // New returns a new Appender that indexes documents into Elasticsearch.
@@ -124,11 +130,15 @@ func New(client elastictransport.Interface, cfg Config) (*Appender, error) {
 		metrics:   ms,
 	}
 	indexer.metricAttributeSet = metric.WithAttributeSet(indexer.config.MetricAttributes)
+	if indexer.config.MetricAttributes.Len() > 0 {
+		indexer.metricAddOpts = []metric.AddOption{indexer.metricAttributeSet}
+		indexer.metricRecordOpts = []metric.RecordOption{indexer.metricAttributeSet}
+	}
 	// Use the Appender's pointer as the unique ID for the BulkIndexerPool.
 	// Register the Appender ID in the pool.
 	indexer.id = fmt.Sprintf("%p", indexer)
 	indexer.pool.Register(indexer.id)
-	indexer.metrics.availableBulkRequests.Add(context.Background(), int64(cfg.MaxRequests), indexer.metricAttributeSet)
+	indexer.metrics.availableBulkRequests.Add(context.Background(), int64(cfg.MaxRequests), indexer.metricAddOpts...)
 	// We create a cancellable context for the errgroup.Group for unblocking
 	// flushes when Close returns. We intentionally do not use errgroup.WithContext,
 	// because one flush failure should not cause the context to be cancelled.
@@ -171,7 +181,7 @@ func (a *Appender) Close(ctx context.Context) error {
 		<-ctx.Done()
 	}()
 
-	defer a.metrics.availableBulkRequests.Add(context.Background(), -int64(a.config.MaxRequests), a.metricAttributeSet)
+	defer a.metrics.availableBulkRequests.Add(context.Background(), -int64(a.config.MaxRequests), a.metricAddOpts...)
 
 	if err := a.errgroup.Wait(); err != nil {
 		return err
@@ -212,7 +222,7 @@ func (a *Appender) Add(ctx context.Context, index string, document io.WriterTo) 
 		Body:  document,
 	}
 	if len(a.bulkItems) == cap(a.bulkItems) {
-		a.metrics.blockedAdd.Add(context.Background(), 1, a.metricAttributeSet)
+		a.metrics.blockedAdd.Add(context.Background(), 1, a.metricAddOpts...)
 	}
 
 	select {
@@ -224,8 +234,8 @@ func (a *Appender) Add(ctx context.Context, index string, document io.WriterTo) 
 	}
 
 	a.docsAdded.Add(1)
-	a.metrics.docsAdded.Add(context.Background(), 1, a.metricAttributeSet)
-	a.metrics.docsActive.Add(context.Background(), 1, a.metricAttributeSet)
+	a.metrics.docsAdded.Add(context.Background(), 1, a.metricAddOpts...)
+	a.metrics.docsActive.Add(context.Background(), 1, a.metricAddOpts...)
 
 	return nil
 }
@@ -240,7 +250,7 @@ func (a *Appender) flush(ctx context.Context, bulkIndexer *BulkIndexer) error {
 		return nil
 	}
 	defer func() {
-		a.metrics.bulkRequests.Add(context.Background(), 1, a.metricAttributeSet)
+		a.metrics.bulkRequests.Add(context.Background(), 1, a.metricAddOpts...)
 	}()
 
 	logger := a.config.Logger
@@ -274,15 +284,15 @@ func (a *Appender) flush(ctx context.Context, bulkIndexer *BulkIndexer) error {
 	// Record the BulkIndexer buffer's length as the bytesTotal metric after
 	// the request has been flushed.
 	if flushed := bulkIndexer.BytesFlushed(); flushed > 0 {
-		a.metrics.bytesTotal.Add(context.Background(), int64(flushed), a.metricAttributeSet)
+		a.metrics.bytesTotal.Add(context.Background(), int64(flushed), a.metricAddOpts...)
 	}
 	// Record the BulkIndexer uncompressed bytes written to the buffer
 	// as the bytesUncompressedTotal metric after the request has been flushed.
 	if flushed := bulkIndexer.BytesUncompressedFlushed(); flushed > 0 {
-		a.metrics.bytesUncompressedTotal.Add(context.Background(), int64(flushed), a.metricAttributeSet)
+		a.metrics.bytesUncompressedTotal.Add(context.Background(), int64(flushed), a.metricAddOpts...)
 	}
 	if err != nil {
-		a.metrics.docsActive.Add(context.Background(), -int64(n), a.metricAttributeSet)
+		a.metrics.docsActive.Add(context.Background(), -int64(n), a.metricAddOpts...)
 		logger.Error("bulk indexing request failed", zap.Error(err))
 		if a.otelTracingEnabled() && span.IsRecording() {
 			span.RecordError(err)
@@ -339,7 +349,7 @@ func (a *Appender) flush(ctx context.Context, bulkIndexer *BulkIndexer) error {
 	}
 	docsFailed = int64(len(resp.FailedDocs))
 	totalFlushed := docsFailed + docsIndexed
-	a.metrics.docsActive.Add(context.Background(), -totalFlushed, a.metricAttributeSet)
+	a.metrics.docsActive.Add(context.Background(), -totalFlushed, a.metricAddOpts...)
 	for _, info := range resp.FailedDocs {
 		if info.Status >= 400 && info.Status < 500 {
 			if info.Status == http.StatusTooManyRequests {
@@ -487,8 +497,8 @@ func (a *Appender) runActiveIndexer() {
 			// to reset it to ensure we're using the right client.
 			active.SetClient(a.client)
 
-			a.metrics.availableBulkRequests.Add(context.Background(), -1, a.metricAttributeSet)
-			a.metrics.inflightBulkrequests.Add(context.Background(), 1, a.metricAttributeSet)
+			a.metrics.availableBulkRequests.Add(context.Background(), -1, a.metricAddOpts...)
+			a.metrics.inflightBulkrequests.Add(context.Background(), 1, a.metricAddOpts...)
 			flushTimer.Reset(a.config.FlushInterval)
 		}
 		if err := active.Add(item); err != nil {
@@ -552,15 +562,15 @@ func (a *Appender) runActiveIndexer() {
 				})
 				indexer.Reset()
 				a.pool.Put(a.id, indexer)
-				a.metrics.availableBulkRequests.Add(context.Background(), 1, a.metricAttributeSet)
-				a.metrics.inflightBulkrequests.Add(context.Background(), -1, a.metricAttributeSet)
+				a.metrics.availableBulkRequests.Add(context.Background(), 1, a.metricAddOpts...)
+				a.metrics.inflightBulkrequests.Add(context.Background(), -1, a.metricAddOpts...)
 				a.metrics.flushDuration.Record(context.Background(), took.Seconds(),
-					a.metricAttributeSet,
+					a.metricRecordOpts...,
 				)
 				return err
 			})
 			a.metrics.bufferDuration.Record(context.Background(),
-				time.Since(firstDocTS).Seconds(), a.metricAttributeSet,
+				time.Since(firstDocTS).Seconds(), a.metricRecordOpts...,
 			)
 		}
 		if a.config.Scaling.Disabled {
@@ -569,11 +579,11 @@ func (a *Appender) runActiveIndexer() {
 		now := time.Now()
 		info := a.scalingInformation()
 		if a.maybeScaleDown(now, info, &timedFlush) {
-			a.metrics.activeDestroyed.Add(context.Background(), 1, a.metricAttributeSet)
+			a.metrics.activeDestroyed.Add(context.Background(), 1, a.metricAddOpts...)
 			return
 		}
 		if a.maybeScaleUp(now, info, &fullFlush) {
-			a.metrics.activeCreated.Add(context.Background(), 1, a.metricAttributeSet)
+			a.metrics.activeCreated.Add(context.Background(), 1, a.metricAddOpts...)
 			a.errgroup.Go(func() error {
 				a.runActiveIndexer()
 				return nil

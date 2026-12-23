@@ -32,6 +32,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.elastic.co/fastjson"
+	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.uber.org/zap"
 
 	"github.com/elastic/elastic-transport-go/v8/elastictransport"
@@ -108,6 +110,27 @@ func BenchmarkAppender(b *testing.B) {
 			},
 		})
 	})
+}
+
+func BenchmarkAppenderMetrics(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		attrs attribute.Set
+	}{
+		{name: "EmptyAttrs"},
+		{name: "WithAttrs", attrs: attribute.NewSet(attribute.String("service", "bench"))},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(sdkmetric.NewManualReader()))
+			b.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+			benchmarkAppender(b, docappender.Config{
+				CompressionLevel: gzip.BestSpeed,
+				Scaling:          docappender.ScalingConfig{Disabled: true},
+				MeterProvider:    mp,
+				MetricAttributes: tc.attrs,
+			})
+		})
+	}
 }
 
 func BenchmarkAppenderError(b *testing.B) {
