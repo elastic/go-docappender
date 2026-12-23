@@ -23,11 +23,14 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io"
 	"math/rand/v2"
 	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/klauspost/compress/s2"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -102,6 +105,23 @@ func BenchmarkAppender(b *testing.B) {
 	b.Run("BestCompressionScaling", func(b *testing.B) {
 		benchmarkAppender(b, docappender.Config{
 			CompressionLevel: gzip.BestCompression,
+			Scaling: docappender.ScalingConfig{
+				ScaleUp: docappender.ScaleActionConfig{
+					Threshold: 1, // Scale immediately
+					CoolDown:  1,
+				},
+			},
+		})
+	})
+	b.Run("Snappy", func(b *testing.B) {
+		benchmarkAppender(b, docappender.Config{
+			Compression: docappender.CompressionSnappy,
+			Scaling:     docappender.ScalingConfig{Disabled: true},
+		})
+	})
+	b.Run("SnappyScaling", func(b *testing.B) {
+		benchmarkAppender(b, docappender.Config{
+			Compression: docappender.CompressionSnappy,
 			Scaling: docappender.ScalingConfig{
 				ScaleUp: docappender.ScaleActionConfig{
 					Threshold: 1, // Scale immediately
@@ -368,12 +388,14 @@ func newESClient(b testing.TB, indexed *int64) *elastictransport.Client {
 		body := r.Body
 		switch r.Header.Get("Content-Encoding") {
 		case "gzip":
-			r, err := gzip.NewReader(body)
+			zr, err := gzip.NewReader(body)
 			if err != nil {
 				panic(err)
 			}
-			defer r.Close()
-			body = r
+			defer zr.Close()
+			body = zr
+		case "snappy":
+			body = io.NopCloser(s2.NewReader(body, s2.ReaderMaxBlockSize(64<<10)))
 		}
 
 		var n int64

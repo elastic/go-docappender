@@ -18,6 +18,7 @@
 package docappender
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -30,6 +31,7 @@ import (
 
 	jsoniter "github.com/json-iterator/go"
 	"github.com/klauspost/compress/gzip"
+	"github.com/klauspost/compress/s2"
 	"go.elastic.co/fastjson"
 
 	"github.com/elastic/elastic-transport-go/v8/elastictransport"
@@ -76,7 +78,7 @@ type BulkIndexer struct {
 	bytesUncompFlushed int
 	jsonw              fastjson.Writer
 	writer             *countWriter
-	gzipw              *gzip.Writer
+	comp               *bodyCompressor
 	buf                bytes.Buffer
 	// retryCounts holds the retry count of each retried document in the
 	// buffer, by position. Flush writes the retried documents first, so they
@@ -370,15 +372,90 @@ func newBulkIndexer(cfg BulkIndexerConfig) *BulkIndexer {
 	if len(b.config.RetryOnDocumentStatus) == 0 {
 		b.config.RetryOnDocumentStatus = []int{http.StatusTooManyRequests}
 	}
-	var writer io.Writer
-	if cfg.CompressionLevel != gzip.NoCompression {
-		b.gzipw, _ = gzip.NewWriterLevel(&b.buf, cfg.CompressionLevel)
-		writer = b.gzipw
-	} else {
-		writer = &b.buf
+	b.comp = newBodyCompressor(&b.buf, cfg)
+	writer := io.Writer(&b.buf)
+	if b.comp != nil {
+		writer = b.comp
 	}
 	b.writer = &countWriter{0, writer}
 	return b
+}
+
+// bodyCompressor compresses the bulk buffer. Document retry opens a reader on
+// the compressed bytes, copies the NDJSON for the documents to retry, and
+// writes those bytes back through the compressor.
+type bodyCompressor struct {
+	w        io.WriteCloser
+	encoding string
+	reset    func(io.Writer)
+	open     func(io.Reader) (io.Reader, error)
+	closed   bool
+}
+
+func newBodyCompressor(buf *bytes.Buffer, cfg BulkIndexerConfig) *bodyCompressor {
+	switch cfg.Compression {
+	case CompressionSnappy:
+		// Concurrency 1 writes compressed bytes on this goroutine, so Len and
+		// Reset can use the buffer without additional synchronization.
+		// WriterSnappyCompat emits the Snappy framing stream id (sNaPpY), which
+		// Elasticsearch's HTTP decompressor accepts for Content-Encoding: snappy.
+		sw := s2.NewWriter(buf, s2.WriterSnappyCompat(), s2.WriterConcurrency(1))
+		return &bodyCompressor{
+			w:        sw,
+			encoding: "snappy",
+			reset:    func(w io.Writer) { sw.Reset(w) },
+			open:     openSnappyReader,
+		}
+	case CompressionNone:
+		return nil
+	default:
+		if cfg.CompressionLevel == gzip.NoCompression {
+			return nil
+		}
+		zw, _ := gzip.NewWriterLevel(buf, cfg.CompressionLevel)
+		return &bodyCompressor{
+			w:        zw,
+			encoding: "gzip",
+			reset:    func(w io.Writer) { zw.Reset(w) },
+			open: func(r io.Reader) (io.Reader, error) {
+				return gzip.NewReader(r)
+			},
+		}
+	}
+}
+
+func (c *bodyCompressor) Write(p []byte) (int, error) {
+	if c.closed {
+		return 0, fmt.Errorf("%s: writer is closed", c.encoding)
+	}
+	return c.w.Write(p)
+}
+
+func (c *bodyCompressor) Close() error {
+	if c.closed {
+		return nil
+	}
+	c.closed = true
+	return c.w.Close()
+}
+
+func (c *bodyCompressor) Reset(w io.Writer) {
+	c.closed = false
+	c.reset(w)
+}
+
+func openSnappyReader(r io.Reader) (io.Reader, error) {
+	br := bufio.NewReader(r)
+	const magic = "\xff\x06\x00\x00sNaPpY"
+	hdr, err := br.Peek(len(magic))
+	if err != nil {
+		return nil, fmt.Errorf("snappy: read stream identifier: %w", err)
+	}
+	if string(hdr) != magic {
+		return nil, errors.New("snappy: invalid stream identifier")
+	}
+	// Framed snappy blocks are at most 64KiB. The writer uses snappy-compat mode.
+	return s2.NewReader(br, s2.ReaderMaxBlockSize(64<<10)), nil
 }
 
 // Reset resets bulk indexer, ready for a new request.
@@ -407,8 +484,8 @@ func (b *BulkIndexer) resetBuf() {
 	b.tags = nil
 	b.writer.bytesWritten = 0
 	b.buf.Reset()
-	if b.gzipw != nil {
-		b.gzipw.Reset(&b.buf)
+	if b.comp != nil {
+		b.comp.Reset(&b.buf)
 	}
 }
 
@@ -609,9 +686,9 @@ func (b *BulkIndexer) Flush(ctx context.Context) (BulkIndexerResponseStat, error
 		return BulkIndexerResponseStat{}, errors.New("failed to create bulk index request: nil context")
 	}
 
-	if b.gzipw != nil {
-		if err := b.gzipw.Close(); err != nil {
-			return BulkIndexerResponseStat{}, fmt.Errorf("failed closing the gzip writer: %w", err)
+	if b.comp != nil {
+		if err := b.comp.Close(); err != nil {
+			return BulkIndexerResponseStat{}, fmt.Errorf("failed closing the %s writer: %w", b.comp.encoding, err)
 		}
 	}
 
@@ -620,8 +697,8 @@ func (b *BulkIndexer) Flush(ctx context.Context) (BulkIndexerResponseStat, error
 		return BulkIndexerResponseStat{}, fmt.Errorf("failed to create bulk index request: %w", err)
 	}
 
-	if b.gzipw != nil {
-		req.Header.Set("Content-Encoding", "gzip")
+	if b.comp != nil {
+		req.Header.Set("Content-Encoding", b.comp.encoding)
 	}
 
 	sentItems := b.itemsAdded
@@ -641,8 +718,8 @@ func (b *BulkIndexer) Flush(ctx context.Context) (BulkIndexerResponseStat, error
 	// request, before resetBuf drops them.
 	sentRetryCounts := b.retryCounts
 
-	// Reset the buffer and gzip writer so they can be reused in case
-	// document level retries are needed.
+	// Reset the buffer and compressor so they can be reused when document
+	// level retries need to recompress a subset of the sent body.
 	b.resetBuf()
 
 	b.bytesFlushed = bytesFlushed
@@ -706,16 +783,20 @@ func (b *BulkIndexer) Flush(ctx context.Context) (BulkIndexerResponseStat, error
 // any partially queued retries.
 func (b *BulkIndexer) processFailedDocs(resp *BulkIndexerResponseStat, bodyBuf []byte, sentRetryCounts []int) error {
 	// Retries write to b.buf, so the scan needs its own copy of the request.
+	// Compressed bodies are decompressed here and the selected documents are
+	// written back through b.writer, which compresses them again.
 	buf := bytes.Clone(bodyBuf)
-	var gr *gzip.Reader
+	var src io.Reader
 	var scratch []byte
-	if b.gzipw != nil {
+	if b.comp != nil {
 		var err error
-		gr, err = gzip.NewReader(bytes.NewReader(buf))
+		src, err = b.comp.open(bytes.NewReader(buf))
 		if err != nil {
 			return fmt.Errorf("failed to decompress request body: %w", err)
 		}
-		defer gr.Close()
+		if closer, ok := src.(io.Closer); ok {
+			defer closer.Close()
+		}
 		buf = nil
 		scratch = make([]byte, 4096)
 	}
@@ -726,10 +807,10 @@ func (b *BulkIndexer) processFailedDocs(resp *BulkIndexerResponseStat, bodyBuf [
 	advance := func(to io.Writer, targetLine int) error {
 		for line < targetLine {
 			if len(buf) == 0 {
-				if gr == nil {
+				if src == nil {
 					return io.ErrUnexpectedEOF
 				}
-				n, err := gr.Read(scratch)
+				n, err := src.Read(scratch)
 				if err == io.EOF && n == 0 {
 					return io.ErrUnexpectedEOF
 				}

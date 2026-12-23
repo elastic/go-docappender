@@ -19,6 +19,7 @@ package docappendertest
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"encoding/json"
 	"fmt"
@@ -29,6 +30,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/klauspost/compress/s2"
 
 	"github.com/elastic/elastic-transport-go/v8/elastictransport"
 	"github.com/stretchr/testify/assert"
@@ -157,12 +160,22 @@ func decodeBulkRequest(r *http.Request) (
 	body := r.Body
 	switch r.Header.Get("Content-Encoding") {
 	case "gzip":
-		r, err := gzip.NewReader(body)
+		zr, err := gzip.NewReader(body)
 		if err != nil {
 			panic(err)
 		}
-		defer r.Close()
-		body = r
+		defer zr.Close()
+		body = zr
+	case "snappy":
+		compressed, err := io.ReadAll(body)
+		if err != nil {
+			panic(err)
+		}
+		const magic = "\xff\x06\x00\x00sNaPpY"
+		if len(compressed) < len(magic) || string(compressed[:len(magic)]) != magic {
+			panic(fmt.Sprintf("Content-Encoding snappy body is not framed snappy, prefix %q", compressed[:min(len(compressed), 16)]))
+		}
+		body = io.NopCloser(s2.NewReader(bytes.NewReader(compressed), s2.ReaderMaxBlockSize(64<<10)))
 	}
 	cr := &countReader{
 		ReadCloser: body,

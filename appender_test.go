@@ -596,6 +596,50 @@ func TestAppenderEncoding(t *testing.T) {
 	}, decoded)
 }
 
+func TestCompressionConfig(t *testing.T) {
+	client := docappendertest.NewMockElasticsearchClient(t, func(http.ResponseWriter, *http.Request) {})
+
+	t.Run("snappy ignores compression level", func(t *testing.T) {
+		indexer, err := docappender.New(client, docappender.Config{
+			Compression:      docappender.CompressionSnappy,
+			CompressionLevel: 99,
+		})
+		require.NoError(t, err)
+		require.NoError(t, indexer.Close(context.Background()))
+	})
+
+	t.Run("snappy enforces minimum flush bytes", func(t *testing.T) {
+		_, err := docappender.New(client, docappender.Config{
+			Compression: docappender.CompressionSnappy,
+			FlushBytes:  1024,
+		})
+		require.ErrorContains(t, err, "too small")
+	})
+
+	t.Run("none does not apply the gzip flush-bytes floor", func(t *testing.T) {
+		indexer, err := docappender.New(client, docappender.Config{
+			Compression:      docappender.CompressionNone,
+			CompressionLevel: gzip.BestSpeed,
+			FlushBytes:       1024,
+		})
+		require.NoError(t, err)
+		require.NoError(t, indexer.Close(context.Background()))
+	})
+
+	t.Run("unsupported compression", func(t *testing.T) {
+		_, err := docappender.NewBulkIndexer(docappender.BulkIndexerConfig{
+			Client:      client,
+			Compression: 99,
+		})
+		require.ErrorContains(t, err, "unsupported compression")
+	})
+
+	t.Run("gzip level still validated", func(t *testing.T) {
+		_, err := docappender.New(client, docappender.Config{CompressionLevel: 10})
+		require.ErrorContains(t, err, "CompressionLevel")
+	})
+}
+
 func TestAppenderCompressionLevel(t *testing.T) {
 	var bytesTotal int64
 	var bytesUncompressedTotal int64
@@ -1239,6 +1283,23 @@ func TestAppenderRetryDocument(t *testing.T) {
 				MaxDocumentRetries:      100,
 				FlushInterval:           100 * time.Millisecond,
 				CompressionLevel:        gzip.BestCompression,
+				PopulateFailedDocsInput: true,
+			},
+		},
+		"snappy": {
+			cfg: docappender.Config{
+				MaxRequests:        1,
+				MaxDocumentRetries: 100,
+				FlushInterval:      100 * time.Millisecond,
+				Compression:        docappender.CompressionSnappy,
+			},
+		},
+		"snappy,populateFailedDocsInput": {
+			cfg: docappender.Config{
+				MaxRequests:             1,
+				MaxDocumentRetries:      100,
+				FlushInterval:           100 * time.Millisecond,
+				Compression:             docappender.CompressionSnappy,
 				PopulateFailedDocsInput: true,
 			},
 		},
