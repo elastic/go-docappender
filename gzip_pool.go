@@ -18,6 +18,7 @@
 package docappender
 
 import (
+	"bufio"
 	"bytes"
 	"io"
 	"sync"
@@ -33,67 +34,97 @@ import (
 const (
 	gzipMinLevel = gzip.HuffmanOnly
 	gzipMaxLevel = gzip.BestCompression
+	// gzipBufSize coalesces small writes in front of gzip.Writer so
+	// klauspost/compress/gzip hashes larger chunks with SIMD crc32 instead of
+	// falling back to scalar crc32 on writes below 64 bytes.
+	gzipBufSize = 8 << 10
 )
 
 var gzipPools [gzipMaxLevel - gzipMinLevel + 1]sync.Pool
 
-// pooledGzipWriter compresses into buf using a gzip.Writer borrowed from a
-// process-wide pool. flate.NewWriter allocates several hundred KiB of state,
-// which is wasteful when a BulkIndexer sends a single request.
+type pooledGzipEntry struct {
+	zw *gzip.Writer
+	bw *bufio.Writer
+}
+
+// pooledGzipWriter compresses into buf using a gzip.Writer and bufio.Writer
+// borrowed from a process-wide pool. flate.NewWriter allocates several hundred
+// KiB of state, which is wasteful when a BulkIndexer sends a single request.
 //
-// The writer is checked out lazily on the first Write and returned by
-// release. A pooled writer is always attached to io.Discard, so it never
-// references a BulkIndexer buffer owned by another request.
+// The entry is checked out lazily on the first Write and returned by release.
+// While pooled, both writers are attached to io.Discard so they never
+// reference a BulkIndexer buffer owned by another request.
 type pooledGzipWriter struct {
 	level int
 	buf   *bytes.Buffer
-	zw    *gzip.Writer
+	entry *pooledGzipEntry
 }
 
 func (w *pooledGzipWriter) Write(p []byte) (int, error) {
-	if w.zw == nil {
-		zw, err := getGzipWriter(w.level, w.buf)
+	if w.entry == nil {
+		entry, err := getGzipWriter(w.level, w.buf)
 		if err != nil {
 			return 0, err
 		}
-		w.zw = zw
+		w.entry = entry
 	}
-	return w.zw.Write(p)
+	if w.entry.bw != nil {
+		return w.entry.bw.Write(p)
+	}
+	return w.entry.zw.Write(p)
 }
 
-// Close flushes any pending compressed data to the buffer. It is a no-op if
-// nothing was written since the last release.
+// Close flushes any pending buffered and compressed data to the buffer. It is
+// a no-op if nothing was written since the last release.
 func (w *pooledGzipWriter) Close() error {
-	if w.zw == nil {
+	if w.entry == nil {
 		return nil
 	}
-	return w.zw.Close()
-}
-
-// release discards any state and returns the writer to the pool. The next
-// Write checks out a writer again.
-func (w *pooledGzipWriter) release() {
-	if w.zw == nil {
-		return
-	}
-	putGzipWriter(w.level, w.zw)
-	w.zw = nil
-}
-
-func getGzipWriter(level int, dst io.Writer) (*gzip.Writer, error) {
-	if level >= gzipMinLevel && level <= gzipMaxLevel {
-		if zw, ok := gzipPools[level-gzipMinLevel].Get().(*gzip.Writer); ok {
-			zw.Reset(dst)
-			return zw, nil
+	if w.entry.bw != nil {
+		if err := w.entry.bw.Flush(); err != nil {
+			return err
 		}
 	}
-	return gzip.NewWriterLevel(dst, level)
+	return w.entry.zw.Close()
 }
 
-func putGzipWriter(level int, zw *gzip.Writer) {
+// release discards any state and returns the entry to the pool. The next
+// Write checks out an entry again.
+func (w *pooledGzipWriter) release() {
+	if w.entry == nil {
+		return
+	}
+	putGzipWriter(w.level, w.entry)
+	w.entry = nil
+}
+
+func getGzipWriter(level int, dst io.Writer) (*pooledGzipEntry, error) {
+	pooled := level >= gzipMinLevel && level <= gzipMaxLevel
+	if pooled {
+		if entry, ok := gzipPools[level-gzipMinLevel].Get().(*pooledGzipEntry); ok {
+			entry.zw.Reset(dst)
+			entry.bw.Reset(entry.zw)
+			return entry, nil
+		}
+	}
+	zw, err := gzip.NewWriterLevel(dst, level)
+	if err != nil {
+		return nil, err
+	}
+	entry := &pooledGzipEntry{zw: zw}
+	if pooled {
+		entry.bw = bufio.NewWriterSize(zw, gzipBufSize)
+	}
+	return entry, nil
+}
+
+func putGzipWriter(level int, entry *pooledGzipEntry) {
 	if level < gzipMinLevel || level > gzipMaxLevel {
 		return
 	}
-	zw.Reset(io.Discard)
-	gzipPools[level-gzipMinLevel].Put(zw)
+	entry.zw.Reset(io.Discard)
+	if entry.bw != nil {
+		entry.bw.Reset(io.Discard)
+	}
+	gzipPools[level-gzipMinLevel].Put(entry)
 }

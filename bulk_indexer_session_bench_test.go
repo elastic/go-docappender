@@ -26,7 +26,6 @@ import (
 	"testing"
 
 	"github.com/klauspost/compress/gzip"
-	"github.com/stretchr/testify/require"
 
 	"github.com/elastic/go-docappender/v2"
 )
@@ -53,7 +52,7 @@ func BenchmarkBulkIndexerSession(b *testing.B) {
 	doc := rawDoc(`{"@timestamp":"2026-01-01T00:00:00Z","message":"` + strings.Repeat("log line ", 20) +
 		`","service.name":"checkout","host.name":"node-1","log.level":"info"}`)
 	var body io.WriterTo = doc
-	for _, docs := range []int{10, 160} {
+	for _, docs := range []int{10, 160, 2000} {
 		resp := `{"items":[` + strings.Repeat(`{"create":{"status":201}},`, docs-1) + `{"create":{"status":201}}]}`
 		cfg := docappender.BulkIndexerConfig{
 			Client:           sessionBenchClient{response: []byte(resp)},
@@ -61,12 +60,17 @@ func BenchmarkBulkIndexerSession(b *testing.B) {
 		}
 		session := func(tb testing.TB) {
 			bi, err := docappender.NewBulkIndexer(cfg)
-			require.NoError(tb, err)
-			for range docs {
-				require.NoError(tb, bi.Add(docappender.BulkIndexerItem{Index: "logs-test", Body: body}))
+			if err != nil {
+				tb.Fatal(err)
 			}
-			_, err = bi.Flush(b.Context())
-			require.NoError(tb, err)
+			for range docs {
+				if err := bi.Add(docappender.BulkIndexerItem{Index: "logs-test", Body: body}); err != nil {
+					tb.Fatal(err)
+				}
+			}
+			if _, err = bi.Flush(b.Context()); err != nil {
+				tb.Fatal(err)
+			}
 		}
 		b.Run(fmt.Sprintf("docs=%d", docs), func(b *testing.B) {
 			b.ReportAllocs()
