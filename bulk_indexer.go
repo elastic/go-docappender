@@ -63,6 +63,10 @@ const (
 	HeaderUncompressedLength = "X-Elastic-Uncompressed-Request-Length"
 )
 
+// newline is a read-only NDJSON record separator shared by BulkIndexer.Add
+// calls to avoid per-document heap allocation when passed through io.Writer.
+var newline = []byte{'\n'}
+
 // BulkIndexer issues bulk requests to Elasticsearch. It is NOT safe for concurrent use
 // by multiple goroutines.
 type BulkIndexer struct {
@@ -481,7 +485,7 @@ func (b *BulkIndexer) Add(item BulkIndexerItem) error {
 	if _, err := item.Body.WriteTo(b.writer); err != nil {
 		return fmt.Errorf("failed to write bulk indexer item: %w", err)
 	}
-	if _, err := b.writer.Write([]byte("\n")); err != nil {
+	if _, err := b.writer.Write(newline); err != nil {
 		return fmt.Errorf("failed to write newline: %w", err)
 	}
 	b.appendItem(item.Tag)
