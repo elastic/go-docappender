@@ -358,8 +358,8 @@ func benchmarkAppenderPool(b *testing.B, appenderCount, guaranteed, maxPerID, to
 
 // BenchmarkAppenderHighConcurrency approximates how apm-server uses the
 // Appender under high intake load: many request-handling goroutines, each with
-// its own request-scoped context, add a small batch of events (one Add call per
-// event) and then move on to the next "request". Active indexer autoscaling is
+// its own request-scoped context, add a small batch of events (one BatchWriter flush) and
+// then move on to the next "request". Active indexer autoscaling is
 // enabled and scales up quickly, so that after warm-up the number of active
 // indexers is not the bottleneck and the shared bulkItems channel is.
 //
@@ -370,70 +370,99 @@ func benchmarkAppenderPool(b *testing.B, appenderCount, guaranteed, maxPerID, to
 func BenchmarkAppenderHighConcurrency(b *testing.B) {
 	const eventsPerRequest = 20
 	for _, producers := range []int{16, 256, 1024} {
-		b.Run(fmt.Sprintf("Producers%d", producers), func(b *testing.B) {
-			var indexed int64
-			client := newESClient(b, &indexed)
-			// Use a real meter provider, as apm-server does, so that the
-			// cost of per-document metric updates is represented.
-			rdr := sdkmetric.NewManualReader()
-			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(rdr))
-			defer func() { _ = mp.Shutdown(context.Background()) }()
-			indexer, err := docappender.New(client, docappender.Config{
-				MeterProvider:      mp,
-				CompressionLevel:   gzip.BestSpeed,
-				FlushInterval:      time.Second,
-				FlushBytes:         1 << 20,
-				DocumentBufferSize: 26214,
-				MaxRequests:        64,
-				Scaling: docappender.ScalingConfig{
-					ScaleUp: docappender.ScaleActionConfig{
-						Threshold: 1, // Scale immediately
-						CoolDown:  1,
+		for _, api := range []string{"Add", "BatchWriter"} {
+			b.Run(fmt.Sprintf("Producers%d/%s", producers, api), func(b *testing.B) {
+				var indexed int64
+				client := newESClient(b, &indexed)
+				// Use a real meter provider, as apm-server does, so that the
+				// cost of per-document metric updates is represented.
+				rdr := sdkmetric.NewManualReader()
+				mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(rdr))
+				defer func() { _ = mp.Shutdown(context.Background()) }()
+				indexer, err := docappender.New(client, docappender.Config{
+					MeterProvider:      mp,
+					CompressionLevel:   gzip.BestSpeed,
+					FlushInterval:      time.Second,
+					FlushBytes:         1 << 20,
+					DocumentBufferSize: 26214,
+					MaxRequests:        64,
+					Scaling: docappender.ScalingConfig{
+						ScaleUp: docappender.ScaleActionConfig{
+							Threshold: 1, // Scale immediately
+							CoolDown:  1,
+						},
 					},
-				},
-			})
-			require.NoError(b, err)
-			defer indexer.Close(context.Background())
+				})
+				require.NoError(b, err)
+				defer indexer.Close(context.Background())
 
-			// Use a pool of distinct, realistically compressible documents.
-			// Identical documents compress so well that a flush would hold
-			// ~1M documents, which prevents autoscaling from kicking in.
-			bodies := newDistinctDocumentBodies(4096)
-			b.SetBytes(int64(bodies[0].Len()))
+				// Use a pool of distinct, realistically compressible documents.
+				// Identical documents compress so well that a flush would hold
+				// ~1M documents, which prevents autoscaling from kicking in.
+				bodies := newDistinctDocumentBodies(4096)
+				b.SetBytes(int64(bodies[0].Len()))
 
-			// RunParallel starts SetParallelism*GOMAXPROCS goroutines.
-			b.SetParallelism((producers + runtime.GOMAXPROCS(0) - 1) / runtime.GOMAXPROCS(0))
-			b.ReportAllocs()
-			b.ResetTimer()
-			b.RunParallel(func(pb *testing.PB) {
-				n := rand.IntN(len(bodies))
-				for {
-					// Each "request" has its own cancellable context, like
-					// an incoming HTTP request would.
-					ctx, cancel := context.WithCancel(context.Background())
-					for range eventsPerRequest {
-						if !pb.Next() {
-							cancel()
-							return
+				// RunParallel starts SetParallelism*GOMAXPROCS goroutines.
+				b.SetParallelism((producers + runtime.GOMAXPROCS(0) - 1) / runtime.GOMAXPROCS(0))
+				b.ReportAllocs()
+				b.ResetTimer()
+				b.RunParallel(func(pb *testing.PB) {
+					n := rand.IntN(len(bodies))
+					for {
+						// Each "request" has its own cancellable context, like
+						// an incoming HTTP request would. The bodies are read
+						// asynchronously after the batch is enqueued, so each
+						// request needs its own readers.
+						ctx, cancel := context.WithCancel(context.Background())
+						readers := make([]bytes.Reader, eventsPerRequest)
+						var writer *docappender.BatchWriter
+						if api == "BatchWriter" {
+							// Append straight into the Appender's batches.
+							writer = indexer.NewBatchWriter()
 						}
-						documentBodyCopy := *bodies[n%len(bodies)]
-						n++
-						if err := indexer.Add(ctx, "logs-foo-testing", &documentBodyCopy); err != nil {
-							cancel()
+						var requestEvents int
+						var err error
+						for range eventsPerRequest {
+							if !pb.Next() {
+								break
+							}
+							r := &readers[requestEvents]
+							*r = *bodies[n%len(bodies)]
+							n++
+							requestEvents++
+							if writer != nil {
+								err = writer.Add(ctx, "logs-foo-testing", r)
+							} else {
+								err = indexer.Add(ctx, "logs-foo-testing", r)
+							}
+							if err != nil {
+								break
+							}
+						}
+						if err == nil && writer != nil {
+							err = writer.Flush(ctx)
+						}
+						if writer != nil {
+							writer.Close()
+						}
+						cancel()
+						if err != nil {
 							b.Error(err)
 							return
 						}
+						if requestEvents < eventsPerRequest {
+							return
+						}
 					}
-					cancel()
-				}
+				})
+				b.StopTimer()
+				b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "events/sec")
+				b.ReportMetric(float64(indexer.IndexersActive()), "active_indexers")
+				// Closing the indexer flushes enqueued events.
+				require.NoError(b, indexer.Close(context.Background()))
+				assert.Equal(b, int64(b.N), indexed)
 			})
-			b.StopTimer()
-			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "events/sec")
-			b.ReportMetric(float64(indexer.IndexersActive()), "active_indexers")
-			// Closing the indexer flushes enqueued events.
-			require.NoError(b, indexer.Close(context.Background()))
-			assert.Equal(b, int64(b.N), indexed)
-		})
+		}
 	}
 }
 
