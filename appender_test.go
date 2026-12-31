@@ -18,6 +18,7 @@
 package docappender_test
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -36,6 +37,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.elastic.co/fastjson"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -572,7 +574,7 @@ func TestAppenderEncoding(t *testing.T) {
 	require.NoError(t, err)
 	defer indexer.Close(context.Background())
 
-	err = indexer.Add(context.Background(), "logs-foo-testing", newJSONReader(map[string]any{
+	err = addOne(indexer, context.Background(), "logs-foo-testing", newJSONReader(map[string]any{
 		"@timestamp":            time.Unix(123, 456789111).UTC().Format(docappendertest.TimestampFormat),
 		"data_stream.type":      "logs",
 		"data_stream.dataset":   "foo",
@@ -1516,7 +1518,7 @@ func TestAppenderCloseInterruptAdd(t *testing.T) {
 	addContext, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
-		added <- indexer.Add(addContext, "logs-foo-testing", readerFunc(func(w io.Writer) (int64, error) {
+		added <- addOne(indexer, addContext, "logs-foo-testing", readerFunc(func(w io.Writer) (int64, error) {
 			close(readInvoked)
 			n, err := w.Write([]byte("{}"))
 			return int64(n), err
@@ -1702,7 +1704,7 @@ func TestAppenderPipeline(t *testing.T) {
 	require.NoError(t, err)
 	defer indexer.Close(context.Background())
 
-	err = indexer.Add(context.Background(), "logs-foo-testing", newJSONReader(map[string]any{
+	err = addOne(indexer, context.Background(), "logs-foo-testing", newJSONReader(map[string]any{
 		"@timestamp":            time.Unix(123, 456789111).UTC().Format(docappendertest.TimestampFormat),
 		"data_stream.type":      "logs",
 		"data_stream.dataset":   "foo",
@@ -1732,7 +1734,7 @@ func TestAppenderRequireDataStream(t *testing.T) {
 	require.NoError(t, err)
 	defer indexer.Close(context.Background())
 
-	err = indexer.Add(context.Background(), "logs-foo-testing", newJSONReader(map[string]any{
+	err = addOne(indexer, context.Background(), "logs-foo-testing", newJSONReader(map[string]any{
 		"@timestamp":            time.Unix(123, 456789111).UTC().Format(docappendertest.TimestampFormat),
 		"data_stream.type":      "logs",
 		"data_stream.dataset":   "foo",
@@ -1774,7 +1776,7 @@ func TestAppenderIncludeSource(t *testing.T) {
 			require.NoError(t, err)
 			defer indexer.Close(context.Background())
 
-			err = indexer.Add(context.Background(), "logs-foo-testing", newJSONReader(map[string]any{
+			err = addOne(indexer, context.Background(), "logs-foo-testing", newJSONReader(map[string]any{
 				"@timestamp":            time.Unix(123, 456789111).UTC().Format(docappendertest.TimestampFormat),
 				"data_stream.type":      "logs",
 				"data_stream.dataset":   "foo",
@@ -1803,7 +1805,7 @@ func TestAppenderScaling(t *testing.T) {
 	}
 	sendDocuments := func(t *testing.T, indexer *docappender.Appender, docs int) {
 		for i := 0; i < docs; i++ {
-			err := indexer.Add(context.Background(), "logs-foo-testing", newJSONReader(map[string]any{
+			err := addOne(indexer, context.Background(), "logs-foo-testing", newJSONReader(map[string]any{
 				"@timestamp":            time.Now().Format(docappendertest.TimestampFormat),
 				"data_stream.type":      "logs",
 				"data_stream.dataset":   "foo",
@@ -2245,14 +2247,14 @@ func setGOMAXPROCS(t *testing.T, new int) {
 }
 
 func addMinimalDoc(t testing.TB, indexer *docappender.Appender, index string) {
-	err := indexer.Add(context.Background(), index, newJSONReader(map[string]any{
+	err := addOne(indexer, context.Background(), index, newJSONReader(map[string]any{
 		"@timestamp": time.Now().Format(docappendertest.TimestampFormat),
 	}))
 	require.NoError(t, err)
 }
 
 func addDoc(t testing.TB, indexer *docappender.Appender, index string) {
-	err := indexer.Add(context.Background(), index, newJSONReader(map[string]any{
+	err := addOne(indexer, context.Background(), index, newJSONReader(map[string]any{
 		"@timestamp": time.Now().Format(docappendertest.TimestampFormat),
 		"agent":      map[string]any{"name": strings.Repeat("foobar", 1000)},
 	}))
@@ -2399,14 +2401,14 @@ func TestAppenderAddNoAlloc(t *testing.T) {
 					goto warmupFlushed
 				default:
 				}
-				require.NoError(t, indexer.Add(ctx, "logs-generic.otel-default", body))
+				require.NoError(t, addOne(indexer, ctx, "logs-generic.otel-default", body))
 				warmupDocs++
 				require.Less(t, warmupDocs, int64(2000), "expected warmup flush")
 			}
 		warmupFlushed:
 			// Drain any tail items into the re-acquired warmed-up BulkIndexer,
 			// plus one extra item in case the flush occurred cleanly at the boundary.
-			require.NoError(t, indexer.Add(ctx, "logs-generic.otel-default", body))
+			require.NoError(t, addOne(indexer, ctx, "logs-generic.otel-default", body))
 			warmupDocs++
 			require.Eventually(t, func() bool {
 				return body.written.Load() >= warmupDocs
@@ -2415,7 +2417,7 @@ func TestAppenderAddNoAlloc(t *testing.T) {
 			// Add 50 small documents (~6 KB total, well below FlushBytes=64 KB)
 			// so no flush or buffer growth occurs during measurement.
 			allocs := testing.AllocsPerRun(50, func() {
-				if err := indexer.Add(ctx, "logs-generic.otel-default", body); err != nil {
+				if err := addOne(indexer, ctx, "logs-generic.otel-default", body); err != nil {
 					t.Fatal(err)
 				}
 			})
@@ -2451,4 +2453,410 @@ func TestAppenderAddNoAlloc(t *testing.T) {
 			assert.True(t, sawQueued)
 		})
 	}
+}
+
+func TestAppenderAddBatch(t *testing.T) {
+	var totalDocs atomic.Int64
+	client := docappendertest.NewMockElasticsearchClient(t, func(w http.ResponseWriter, r *http.Request) {
+		var n int64
+		var jsonw fastjson.Writer
+		jsonw.RawString(`{"items":[`)
+		scanner := bufio.NewScanner(r.Body)
+		for scanner.Scan() {
+			require.True(t, scanner.Scan())
+			if n > 0 {
+				jsonw.RawByte(',')
+			}
+			jsonw.RawString(`{"create":{"status":201}}`)
+			n++
+		}
+		jsonw.RawString(`]}`)
+		totalDocs.Add(n)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(jsonw.Bytes())
+	})
+
+	rdr := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(rdr))
+	defer func() { _ = mp.Shutdown(context.Background()) }()
+
+	indexer, err := docappender.New(client, docappender.Config{
+		CompressionLevel:   gzip.NoCompression,
+		FlushBytes:         512,
+		FlushInterval:      time.Hour,
+		DocumentBufferSize: 16,
+		Scaling:            docappender.ScalingConfig{Disabled: true},
+		MeterProvider:      mp,
+	})
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	body := &countingStaticBody{
+		payload: []byte(`{"@timestamp":"2026-12-16T12:00:00.000Z","message":"batch"}`),
+	}
+
+	// Empty batch is a no-op.
+	n, err := indexer.AddBatch(ctx, nil)
+	assert.NoError(t, err)
+	assert.Zero(t, n)
+
+	// Single-item batch.
+	n, err = indexer.AddBatch(ctx, []docappender.BulkIndexerItem{
+		{Index: "logs-foo-testing", Body: body},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+
+	// Multi-item batch with immediate caller slice mutation to ensure ownership copy.
+	items := make([]docappender.BulkIndexerItem, 10)
+	for i := range items {
+		items[i] = docappender.BulkIndexerItem{Index: "logs-foo-testing", Body: body}
+	}
+	n, err = indexer.AddBatch(ctx, items)
+	require.NoError(t, err)
+	assert.Equal(t, 10, n)
+	clear(items)
+
+	// Oversized batch (> DocumentBufferSize=16) chunks cleanly.
+	big := make([]docappender.BulkIndexerItem, 37)
+	for i := range big {
+		big[i] = docappender.BulkIndexerItem{Index: "logs-foo-testing", Body: body}
+	}
+	n, err = indexer.AddBatch(ctx, big)
+	require.NoError(t, err)
+	assert.Equal(t, 37, n)
+
+	require.NoError(t, indexer.Close(ctx))
+	assert.Equal(t, int64(48), totalDocs.Load())
+	assert.Equal(t, int64(48), body.written.Load())
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, rdr.Collect(ctx, &rm))
+	var sawCount bool
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name == "elasticsearch.events.count" {
+				sum := m.Data.(metricdata.Sum[int64])
+				require.Len(t, sum.DataPoints, 1)
+				assert.Equal(t, int64(48), sum.DataPoints[0].Value)
+				sawCount = true
+			}
+		}
+	}
+	assert.True(t, sawCount)
+}
+
+func TestAppenderAddBatchValidation(t *testing.T) {
+	client := docappendertest.NewMockElasticsearchClient(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unexpected bulk request")
+		w.WriteHeader(http.StatusOK)
+	})
+	indexer, err := docappender.New(client, docappender.Config{
+		CompressionLevel: gzip.NoCompression,
+		Scaling:          docappender.ScalingConfig{Disabled: true},
+	})
+	require.NoError(t, err)
+	defer func() { _ = indexer.Close(context.Background()) }()
+
+	body := &countingStaticBody{payload: []byte(`{}`)}
+
+	n, err := indexer.AddBatch(context.Background(), []docappender.BulkIndexerItem{
+		{Index: "logs-foo-testing", Body: body},
+		{Index: "", Body: body},
+	})
+	assert.Error(t, err)
+	assert.Zero(t, n)
+
+	n, err = indexer.AddBatch(context.Background(), []docappender.BulkIndexerItem{
+		{Index: "logs-foo-testing", Body: body},
+		{Index: "logs-foo-testing", Body: nil},
+	})
+	assert.Error(t, err)
+	assert.Zero(t, n)
+	assert.Zero(t, body.written.Load())
+}
+
+func TestAppenderAddBatchBufferLimitAndCloseInterrupt(t *testing.T) {
+	srvctx, cancelSrv := context.WithCancel(context.Background())
+	defer cancelSrv()
+	client := docappendertest.NewMockElasticsearchClient(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-srvctx.Done():
+		case <-r.Context().Done():
+		}
+	})
+
+	const docBufferSize = 20
+	const maxRequests = 1
+	indexer, err := docappender.New(client, docappender.Config{
+		FlushBytes:         1,
+		MaxRequests:        maxRequests,
+		DocumentBufferSize: docBufferSize,
+		Scaling:            docappender.ScalingConfig{Disabled: true},
+	})
+	require.NoError(t, err)
+	defer func() { _ = indexer.Close(context.Background()) }()
+
+	// Occupy the single in-flight bulk request plus the one item pulled by
+	// runActiveIndexer while blocked on pool.Get.
+	for range maxRequests + 1 {
+		addMinimalDoc(t, indexer, "logs-foo-testing")
+	}
+
+	// Fill the exact DocumentBufferSize (20 docs) using two 10-item batches.
+	body := &countingStaticBody{payload: []byte(`{}`)}
+	batch10 := make([]docappender.BulkIndexerItem, 10)
+	for i := range batch10 {
+		batch10[i] = docappender.BulkIndexerItem{Index: "logs-foo-testing", Body: body}
+	}
+	for range 2 {
+		n, err := indexer.AddBatch(context.Background(), batch10)
+		require.NoError(t, err)
+		assert.Equal(t, 10, n)
+	}
+
+	// Next AddBatch must block because DocumentBufferSize documents are already queued.
+	type addRes struct {
+		n   int
+		err error
+	}
+	resCh := make(chan addRes, 1)
+	go func() {
+		n, err := indexer.AddBatch(context.Background(), batch10)
+		resCh <- addRes{n: n, err: err}
+	}()
+
+	select {
+	case res := <-resCh:
+		t.Fatalf("AddBatch returned unexpectedly: n=%d err=%v", res.n, res.err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Closing must interrupt the blocked AddBatch with ErrClosed.
+	closeCtx, cancelClose := context.WithCancel(context.Background())
+	cancelClose()
+	_ = indexer.Close(closeCtx)
+
+	select {
+	case res := <-resCh:
+		assert.ErrorIs(t, res.err, docappender.ErrClosed)
+		assert.Zero(t, res.n)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for blocked AddBatch to unblock on Close")
+	}
+}
+
+func TestAppenderAddBatchNoAlloc(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping allocation test in short mode")
+	}
+	flushed := make(chan struct{}, 16)
+	client := docappendertest.NewMockElasticsearchClient(t, func(w http.ResponseWriter, r *http.Request) {
+		var jsonw fastjson.Writer
+		jsonw.RawString(`{"items":[`)
+		scanner := bufio.NewScanner(r.Body)
+		first := true
+		for scanner.Scan() {
+			if !scanner.Scan() {
+				break
+			}
+			if !first {
+				jsonw.RawByte(',')
+			}
+			first = false
+			jsonw.RawString(`{"create":{"status":201}}`)
+		}
+		jsonw.RawString(`]}`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(jsonw.Bytes())
+		select {
+		case flushed <- struct{}{}:
+		default:
+		}
+	})
+
+	rdr := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(rdr))
+	defer func() { _ = mp.Shutdown(context.Background()) }()
+
+	indexer, err := docappender.New(client, docappender.Config{
+		CompressionLevel:   gzip.NoCompression,
+		FlushBytes:         128 * 1024,
+		FlushInterval:      time.Hour,
+		MaxRequests:        1,
+		DocumentBufferSize: 1024,
+		Scaling:            docappender.ScalingConfig{Disabled: true},
+		MeterProvider:      mp,
+	})
+	require.NoError(t, err)
+	defer func() { _ = indexer.Close(context.Background()) }()
+
+	body := &countingStaticBody{
+		payload: []byte(`{"@timestamp":"2026-12-16T12:00:00.000Z","message":"hello world"}`),
+	}
+	items := make([]docappender.BulkIndexerItem, 10)
+	for i := range items {
+		items[i] = docappender.BulkIndexerItem{Index: "logs-generic.otel-default", Body: body}
+	}
+	ctx := context.Background()
+
+	// Warm up BulkIndexer buffer, batchPool, and OTel metric maps.
+	var warmupDocs int64
+	for {
+		select {
+		case <-flushed:
+			goto warmupDone
+		default:
+		}
+		n, err := indexer.AddBatch(ctx, items)
+		require.NoError(t, err)
+		warmupDocs += int64(n)
+		require.Less(t, warmupDocs, int64(5000))
+	}
+warmupDone:
+	n, err := indexer.AddBatch(ctx, items)
+	require.NoError(t, err)
+	warmupDocs += int64(n)
+	require.Eventually(t, func() bool {
+		return body.written.Load() >= warmupDocs
+	}, 5*time.Second, time.Millisecond)
+
+	// Measure steady-state allocations for 20 batches of 10 (~25 KB, below FlushBytes=128 KB).
+	allocs := testing.AllocsPerRun(20, func() {
+		if _, err := indexer.AddBatch(ctx, items); err != nil {
+			t.Fatal(err)
+		}
+	})
+	assert.Zero(t, allocs)
+}
+
+func TestAppenderAddBatchChunkPartialError(t *testing.T) {
+	srvctx, cancelSrv := context.WithCancel(context.Background())
+	defer cancelSrv()
+	client := docappendertest.NewMockElasticsearchClient(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-srvctx.Done():
+		case <-r.Context().Done():
+		}
+	})
+
+	const docBufferSize = 5
+	const maxRequests = 1
+	indexer, err := docappender.New(client, docappender.Config{
+		FlushBytes:         1,
+		MaxRequests:        maxRequests,
+		DocumentBufferSize: docBufferSize,
+		Scaling:            docappender.ScalingConfig{Disabled: true},
+	})
+	require.NoError(t, err)
+	defer func() {
+		closeCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_ = indexer.Close(closeCtx)
+	}()
+
+	// Occupy the single in-flight request plus the one item pulled by runActiveIndexer.
+	for range maxRequests + 1 {
+		addMinimalDoc(t, indexer, "logs-foo-testing")
+	}
+
+	// Send 8 items (> docBufferSize=5) with a short timeout: the first chunk of 5
+	// fills the buffer and succeeds, while the second chunk of 3 times out.
+	body := &countingStaticBody{payload: []byte(`{}`)}
+	items := make([]docappender.BulkIndexerItem, 8)
+	for i := range items {
+		items[i] = docappender.BulkIndexerItem{Index: "logs-foo-testing", Body: body}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	added, err := indexer.AddBatch(ctx, items)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, docBufferSize, added)
+}
+
+// addOne enqueues a single document with AddBatch.
+func addOne(a *docappender.Appender, ctx context.Context, index string, body io.WriterTo) error {
+	_, err := a.AddBatch(ctx, []docappender.BulkIndexerItem{{Index: index, Body: body}})
+	return err
+}
+
+func TestAppenderDroppedDocumentsOnClose(t *testing.T) {
+	srvctx, cancelSrv := context.WithCancel(context.Background())
+	defer cancelSrv()
+	client := docappendertest.NewMockElasticsearchClient(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-srvctx.Done():
+		case <-r.Context().Done():
+		}
+	})
+
+	core, logs := observer.New(zapcore.WarnLevel)
+	rdr := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(rdr))
+	defer func() { _ = mp.Shutdown(context.Background()) }()
+
+	const maxRequests = 1
+	indexer, err := docappender.New(client, docappender.Config{
+		FlushBytes:         1,
+		MaxRequests:        maxRequests,
+		DocumentBufferSize: 100,
+		Scaling:            docappender.ScalingConfig{Disabled: true},
+		Logger:             zap.New(core),
+		MeterProvider:      mp,
+	})
+	require.NoError(t, err)
+
+	// Occupy the single in-flight bulk request, plus the item that the active
+	// indexer pulled and is blocked on getting a bulk indexer for.
+	total := 0
+	for range maxRequests + 1 {
+		addMinimalDoc(t, indexer, "logs-foo-testing")
+		total++
+	}
+	// Queue many more documents, in several batches.
+	body := &countingStaticBody{payload: []byte(`{}`)}
+	items := make([]docappender.BulkIndexerItem, 10)
+	for i := range items {
+		items[i] = docappender.BulkIndexerItem{Index: "logs-foo-testing", Body: body}
+	}
+	for range 5 {
+		n, err := indexer.AddBatch(context.Background(), items)
+		require.NoError(t, err)
+		total += n
+	}
+
+	// Close with an expired context: pending bulk requests are cancelled, and
+	// the queued documents cannot be indexed.
+	closeCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = indexer.Close(closeCtx)
+
+	// No document is left in the queue, whether it was in a cancelled bulk
+	// request or dropped as no bulk indexer was available. Documents of a
+	// cancelled bulk request, and dropped documents, are counted as timed out.
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, rdr.Collect(context.Background(), &rm))
+	var timedOut, queued int64
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			switch m.Name {
+			case "elasticsearch.events.processed":
+				for _, dp := range m.Data.(metricdata.Sum[int64]).DataPoints {
+					if status, _ := dp.Attributes.Value("status"); status.AsString() == "Timeout" {
+						timedOut += dp.Value
+					}
+				}
+			case "elasticsearch.events.queued":
+				for _, dp := range m.Data.(metricdata.Sum[int64]).DataPoints {
+					queued += dp.Value
+				}
+			}
+		}
+	}
+	assert.LessOrEqual(t, timedOut, int64(total))
+	assert.Zero(t, queued)
+
+	// Dropping documents must not log per document: at most one log.
+	assert.LessOrEqual(t, len(logs.FilterMessageSnippet("dropped documents").All()), 1)
 }

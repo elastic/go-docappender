@@ -43,7 +43,7 @@ func sendEvents(t *testing.T, indexer *docappender.Appender, index string) {
 	for i := 0; i < N; i++ {
 		encoded, err := json.Marshal(map[string]any{"@timestamp": time.Now().Format(docappendertest.TimestampFormat)})
 		require.NoError(t, err)
-		err = indexer.Add(context.Background(), index, bytes.NewReader(encoded))
+		_, err = indexer.AddBatch(context.Background(), []docappender.BulkIndexerItem{{Index: index, Body: bytes.NewReader(encoded)}})
 		require.NoError(t, err)
 	}
 
