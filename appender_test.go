@@ -18,12 +18,14 @@
 package docappender_test
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"runtime"
 	"sort"
@@ -36,6 +38,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.elastic.co/fastjson"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -2451,4 +2454,501 @@ func TestAppenderAddNoAlloc(t *testing.T) {
 			assert.True(t, sawQueued)
 		})
 	}
+}
+
+func TestAppenderDroppedDocumentsOnClose(t *testing.T) {
+	srvctx, cancelSrv := context.WithCancel(context.Background())
+	defer cancelSrv()
+	client := docappendertest.NewMockElasticsearchClient(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-srvctx.Done():
+		case <-r.Context().Done():
+		}
+	})
+
+	core, logs := observer.New(zapcore.WarnLevel)
+	rdr := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(rdr))
+	defer func() { _ = mp.Shutdown(context.Background()) }()
+
+	const maxRequests = 1
+	indexer, err := docappender.New(client, docappender.Config{
+		FlushBytes:         1,
+		MaxRequests:        maxRequests,
+		DocumentBufferSize: 100,
+		Scaling:            docappender.ScalingConfig{Disabled: true},
+		Logger:             zap.New(core),
+		MeterProvider:      mp,
+	})
+	require.NoError(t, err)
+
+	// Occupy the single in-flight bulk request, plus the item that the active
+	// indexer pulled and is blocked on getting a bulk indexer for.
+	total := 0
+	for range maxRequests + 1 {
+		addMinimalDoc(t, indexer, "logs-foo-testing")
+		total++
+	}
+	// Queue many more documents, in several batches.
+	tracker := newBodyTracker()
+	const queuedBatches, docsPerBatch = 5, 10
+	var id int
+	for range queuedBatches {
+		w := indexer.NewBatchWriter()
+		for range docsPerBatch {
+			require.NoError(t, w.Add(context.Background(), "logs-foo-testing", tracker.body(id)))
+			id++
+			total++
+		}
+		require.NoError(t, w.Flush(context.Background()))
+		w.Close()
+	}
+
+	// Close with an expired context: pending bulk requests are cancelled, and
+	// the queued documents cannot be indexed.
+	closeCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = indexer.Close(closeCtx)
+
+	// No document is left in the queue, whether it was in a cancelled bulk
+	// request or dropped as no bulk indexer was available. Documents of a
+	// cancelled bulk request, and dropped documents, are counted as timed out.
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, rdr.Collect(context.Background(), &rm))
+	var timedOut, queued int64
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			switch m.Name {
+			case "elasticsearch.events.processed":
+				for _, dp := range m.Data.(metricdata.Sum[int64]).DataPoints {
+					if status, _ := dp.Attributes.Value("status"); status.AsString() == "Timeout" {
+						timedOut += dp.Value
+					}
+				}
+			case "elasticsearch.events.queued":
+				for _, dp := range m.Data.(metricdata.Sum[int64]).DataPoints {
+					queued += dp.Value
+				}
+			}
+		}
+	}
+	assert.LessOrEqual(t, timedOut, int64(total))
+	assert.Zero(t, queued)
+
+	// No document is written more than once. Whether any is dropped instead
+	// depends on whether the cancelled bulk request returns its bulk indexer
+	// before the queue is drained.
+	for id := range queuedBatches * docsPerBatch {
+		assert.LessOrEqual(t, tracker.timesWritten(id), 1, "document %d", id)
+	}
+
+	// Dropping documents must not log per document: at most one log.
+	assert.LessOrEqual(t, len(logs.FilterMessageSnippet("dropped documents").All()), 1)
+}
+
+// newBatchTestAppender returns an Appender that accepts every document, and a
+// counter of the documents received by the mock Elasticsearch.
+func newBatchTestAppender(t *testing.T, cfg docappender.Config) (*docappender.Appender, *atomic.Int64) {
+	t.Helper()
+	var totalDocs atomic.Int64
+	client := docappendertest.NewMockElasticsearchClient(t, func(w http.ResponseWriter, r *http.Request) {
+		var n int64
+		var jsonw fastjson.Writer
+		jsonw.RawString(`{"items":[`)
+		scanner := bufio.NewScanner(r.Body)
+		for scanner.Scan() {
+			require.True(t, scanner.Scan())
+			if n > 0 {
+				jsonw.RawByte(',')
+			}
+			jsonw.RawString(`{"create":{"status":201}}`)
+			n++
+		}
+		jsonw.RawString(`]}`)
+		totalDocs.Add(n)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(jsonw.Bytes())
+	})
+	cfg.CompressionLevel = gzip.NoCompression
+	cfg.FlushInterval = time.Hour
+	cfg.Scaling = docappender.ScalingConfig{Disabled: true}
+	appender, err := docappender.New(client, cfg)
+	require.NoError(t, err)
+	return appender, &totalDocs
+}
+
+// bodyTracker records how often each document body is written.
+type bodyTracker struct {
+	mu      sync.Mutex
+	written map[int]int
+}
+
+func newBodyTracker() *bodyTracker {
+	return &bodyTracker{written: make(map[int]int)}
+}
+
+// body returns the body of the document with the given id.
+func (tr *bodyTracker) body(id int) trackedBody { return trackedBody{tracker: tr, id: id} }
+
+// timesWritten returns how many times the document with the given id was
+// written.
+func (tr *bodyTracker) timesWritten(id int) int {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return tr.written[id]
+}
+
+type trackedBody struct {
+	tracker *bodyTracker
+	id      int
+}
+
+func (b trackedBody) WriteTo(w io.Writer) (int64, error) {
+	b.tracker.mu.Lock()
+	b.tracker.written[b.id]++
+	b.tracker.mu.Unlock()
+	n, err := w.Write([]byte(`{}`))
+	return int64(n), err
+}
+
+func TestBatchWriter(t *testing.T) {
+	appender, totalDocs := newBatchTestAppender(t, docappender.Config{FlushBytes: 512})
+	ctx := context.Background()
+	add := func(w *docappender.BatchWriter, n int) {
+		for range n {
+			require.NoError(t, w.Add(ctx, "logs-foo-testing", staticBody(`{}`)))
+		}
+	}
+
+	// More documents than fit in one batch are enqueued as the batches fill up,
+	// and the writer can be reused after Flush.
+	w := appender.NewBatchWriter()
+	add(w, 600)
+	require.NoError(t, w.Flush(ctx))
+	add(w, 3)
+	require.NoError(t, w.Flush(ctx))
+	require.NoError(t, w.Flush(ctx), "nothing to flush")
+	w.Close()
+
+	require.NoError(t, appender.Close(ctx))
+	assert.Equal(t, int64(603), totalDocs.Load(), "Close does not discard enqueued documents")
+}
+
+func TestAppenderAddRejectedDocuments(t *testing.T) {
+	appender, totalDocs := newBatchTestAppender(t, docappender.Config{})
+
+	assert.Error(t, appender.Add(context.Background(), "", staticBody(`{}`)))
+	assert.Error(t, appender.Add(context.Background(), "logs-foo-testing", nil))
+	require.NoError(t, appender.Add(context.Background(), "logs-foo-testing", staticBody(`{}`)))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	assert.ErrorIs(t, appender.Add(ctx, "logs-foo-testing", staticBody(`{}`)), context.Canceled)
+	require.NoError(t, appender.Close(context.Background()))
+	assert.ErrorIs(t, appender.Add(context.Background(), "logs-foo-testing", staticBody(`{}`)), docappender.ErrClosed)
+	assert.Equal(t, int64(1), totalDocs.Load(), "only the accepted document is written")
+}
+
+func TestBatchWriterValidation(t *testing.T) {
+	appender, _ := newBatchTestAppender(t, docappender.Config{})
+	defer func() { _ = appender.Close(context.Background()) }()
+	w := appender.NewBatchWriter()
+	defer w.Close()
+	ctx := context.Background()
+
+	assert.Error(t, w.Add(ctx, "", staticBody(`{}`)))
+	assert.Error(t, w.Add(ctx, "logs-foo-testing", nil))
+}
+
+func TestBatchWriterFlushErrorKeepsDocuments(t *testing.T) {
+	appender, totalDocs := newBatchTestAppender(t, docappender.Config{})
+	newWriter := func() *docappender.BatchWriter {
+		w := appender.NewBatchWriter()
+		for range 3 {
+			require.NoError(t, w.Add(context.Background(), "logs-foo-testing", staticBody(`{}`)))
+		}
+		return w
+	}
+
+	// A done context does not enqueue the documents, and keeps them in the
+	// writer, which can retry.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w := newWriter()
+	assert.ErrorIs(t, w.Flush(ctx), context.Canceled)
+	require.NoError(t, w.Flush(context.Background()))
+	w.Close()
+
+	require.NoError(t, appender.Close(context.Background()))
+	assert.Equal(t, int64(3), totalDocs.Load())
+
+	// A closed Appender does not enqueue them either, and Close discards them.
+	w = newWriter()
+	assert.ErrorIs(t, w.Flush(context.Background()), docappender.ErrClosed)
+	w.Close()
+	w.Close() // Closing again does nothing.
+	assert.Equal(t, int64(3), totalDocs.Load())
+}
+
+func TestBatchWriterBufferLimitAndCloseInterrupt(t *testing.T) {
+	srvctx, cancelSrv := context.WithCancel(context.Background())
+	defer cancelSrv()
+	client := docappendertest.NewMockElasticsearchClient(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-srvctx.Done():
+		case <-r.Context().Done():
+		}
+	})
+
+	rdr := sdkmetric.NewManualReader(sdkmetric.WithTemporalitySelector(
+		func(ik sdkmetric.InstrumentKind) metricdata.Temporality {
+			return metricdata.CumulativeTemporality
+		},
+	))
+
+	const docBufferSize = 20
+	const maxRequests = 1
+	indexer, err := docappender.New(client, docappender.Config{
+		MeterProvider:      sdkmetric.NewMeterProvider(sdkmetric.WithReader(rdr)),
+		FlushBytes:         1,
+		MaxRequests:        maxRequests,
+		DocumentBufferSize: docBufferSize,
+		Scaling:            docappender.ScalingConfig{Disabled: true},
+	})
+	require.NoError(t, err)
+	defer func() { _ = indexer.Close(context.Background()) }()
+
+	// Occupy the single in-flight bulk request plus the one item pulled by
+	// runActiveIndexer while blocked on pool.Get.
+	for range maxRequests + 1 {
+		addMinimalDoc(t, indexer, "logs-foo-testing")
+	}
+
+	ctx := context.Background()
+	add := func(w *docappender.BatchWriter, n int) error {
+		for range n {
+			if err := w.Add(ctx, "logs-foo-testing", staticBody(`{}`)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	// Fill the exact DocumentBufferSize using two flushed writers.
+	for range 2 {
+		w := indexer.NewBatchWriter()
+		require.NoError(t, add(w, docBufferSize/2))
+		require.NoError(t, w.Flush(ctx))
+	}
+
+	// The next Flush must block, as DocumentBufferSize documents are already
+	// queued.
+	blockedAdds := func() int64 {
+		var rm metricdata.ResourceMetrics
+		require.NoError(t, rdr.Collect(context.Background(), &rm))
+		var blocked int64
+		for _, m := range rm.ScopeMetrics[0].Metrics {
+			if m.Name == "docappender.blocked.add" {
+				for _, dp := range m.Data.(metricdata.Sum[int64]).DataPoints {
+					blocked += dp.Value
+				}
+			}
+		}
+		return blocked
+	}
+	blockedBefore := blockedAdds()
+	w := indexer.NewBatchWriter()
+	require.NoError(t, add(w, docBufferSize/2))
+	errc := make(chan error, 1)
+	go func() { errc <- w.Flush(ctx) }()
+	select {
+	case err := <-errc:
+		t.Fatalf("Flush returned unexpectedly: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// The blocked Flush counts as one blocked call.
+	assert.Equal(t, blockedBefore+1, blockedAdds())
+
+	// Closing the Appender must interrupt the blocked Flush with ErrClosed.
+	closeCtx, cancelClose := context.WithCancel(context.Background())
+	cancelClose()
+	_ = indexer.Close(closeCtx)
+	select {
+	case err := <-errc:
+		assert.ErrorIs(t, err, docappender.ErrClosed)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for blocked Flush to unblock on Close")
+	}
+	w.Close()
+}
+
+func TestBatchWriterAllocs(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping allocation test in short mode")
+	}
+	appender, _ := newBatchTestAppender(t, docappender.Config{
+		FlushBytes:         4 << 20, // no flush while measuring
+		DocumentBufferSize: 1024,
+		MaxRequests:        1,
+	})
+	defer func() { _ = appender.Close(context.Background()) }()
+	body := &countingStaticBody{payload: []byte(`{}`)}
+	const index = "logs-generic.otel-default"
+	ctx := context.Background()
+
+	// request adds n documents with a new writer, and returns n.
+	request := func(n int) int64 {
+		w := appender.NewBatchWriter()
+		defer w.Close()
+		for range n {
+			if err := w.Add(ctx, index, body); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return int64(n)
+	}
+	// Warm up the pools and metric maps, with requests that span batches.
+	var enqueued int64
+	for range 50 {
+		enqueued += request(300)
+	}
+	require.Eventually(t, func() bool {
+		return body.written.Load() >= enqueued
+	}, 10*time.Second, time.Millisecond)
+
+	// Only the writer is allocated, not storage. The storage returns to the
+	// pool when the Appender has processed the batch, so wait for it, to
+	// measure the steady state rather than a lagging consumer. The average
+	// over many runs tolerates the items sync.Pool drops at random under the
+	// race detector.
+	written := body.written.Load()
+	allocs := testing.AllocsPerRun(50, func() {
+		written += request(10)
+		for body.written.Load() < written {
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(time.Millisecond)
+	})
+	assert.LessOrEqual(t, allocs, 1.0)
+}
+
+func TestAppenderAddRacingClose(t *testing.T) {
+	// Documents added while the Appender is closing are either accepted, and
+	// then written exactly once, or rejected with ErrClosed, and then never
+	// written. None is stranded in the queue.
+	for _, useWriter := range []bool{false, true} {
+		t.Run(fmt.Sprintf("BatchWriter=%v", useWriter), func(t *testing.T) {
+			for range 50 {
+				racingCloseIteration(t, useWriter)
+			}
+		})
+	}
+}
+
+func racingCloseIteration(t *testing.T, useWriter bool) {
+	appender, totalDocs := newBatchTestAppender(t, docappender.Config{DocumentBufferSize: 1 << 16})
+	tracker := newBodyTracker()
+	var nextID atomic.Int64
+	type result struct {
+		id    int
+		added bool
+	}
+	var mu sync.Mutex
+	var results []result
+	record := func(id int, err error) {
+		if err != nil {
+			require.ErrorIs(t, err, docappender.ErrClosed)
+		}
+		mu.Lock()
+		results = append(results, result{id: id, added: err == nil})
+		mu.Unlock()
+	}
+
+	// Producers stop by themselves, so that the test does not depend on how
+	// long Close takes, and use a bounded amount of memory.
+	const docsPerProducer = 500
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx := context.Background()
+			if useWriter {
+				// Each flushed batch holds several documents, and a failed
+				// flush rejects the whole pending batch.
+				for range docsPerProducer / 4 {
+					w := appender.NewBatchWriter()
+					var ids []int
+					var err error
+					for range 4 {
+						id := int(nextID.Add(1))
+						ids = append(ids, id)
+						if err = w.Add(ctx, "logs-foo-testing", tracker.body(id)); err != nil {
+							break
+						}
+					}
+					if err == nil {
+						err = w.Flush(ctx)
+					}
+					w.Close()
+					for _, id := range ids {
+						record(id, err)
+					}
+					if err != nil {
+						return
+					}
+				}
+				return
+			}
+			for range docsPerProducer {
+				id := int(nextID.Add(1))
+				err := appender.Add(ctx, "logs-foo-testing", tracker.body(id))
+				record(id, err)
+				if err != nil {
+					return
+				}
+			}
+		}()
+	}
+	time.Sleep(time.Duration(rand.IntN(500)) * time.Microsecond)
+	require.NoError(t, appender.Close(context.Background()))
+	wg.Wait()
+
+	var added int64
+	for _, r := range results {
+		if r.added {
+			added++
+			assert.Equal(t, 1, tracker.timesWritten(r.id), "accepted document %d must be written once", r.id)
+		} else {
+			assert.Zero(t, tracker.timesWritten(r.id), "rejected document %d must not be written", r.id)
+		}
+	}
+	assert.Equal(t, added, totalDocs.Load(), "every accepted document reaches Elasticsearch")
+}
+
+func TestBatchWriterAddAfterFailedFlush(t *testing.T) {
+	// A writer whose full batch failed to enqueue must neither grow past
+	// DocumentBufferSize, which could never be enqueued, nor lose documents.
+	const docBufferSize = 4
+	appender, totalDocs := newBatchTestAppender(t, docappender.Config{DocumentBufferSize: docBufferSize})
+	w := appender.NewBatchWriter()
+	defer w.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for range docBufferSize {
+		require.NoError(t, w.Add(ctx, "logs-foo-testing", staticBody(`{}`)))
+	}
+
+	canceled, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	assert.ErrorIs(t, w.Add(canceled, "logs-foo-testing", staticBody(`{}`)), context.Canceled)
+
+	require.NoError(t, w.Add(ctx, "logs-foo-testing", staticBody(`{}`)))
+	require.NoError(t, w.Flush(ctx))
+	require.NoError(t, appender.Close(ctx))
+	assert.Equal(t, int64(docBufferSize+1), totalDocs.Load())
 }

@@ -136,7 +136,7 @@ func newMetrics(cfg Config) (metrics, error) {
 		},
 		{
 			name:        "docappender.blocked.add",
-			description: "The number of times Add could block due to exhausted capacity in bulkItems channel",
+			description: "The number of times Add, or a BatchWriter flush, blocked due to exhausted capacity in the queue",
 			p:           &ms.blockedAdd,
 		},
 	}
